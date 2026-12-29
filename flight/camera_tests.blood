@@ -1,0 +1,108 @@
+namespace fractal_flyer
+
+test "zooming keeps the point under the cursor fixed, even 28 decades deep" {
+    let center = PlanePoint.from_f64(-0.7436438870371587, 0.13182590420531197)
+    let camera = FlatCamera { center, radius: 1.0e-27, angle: 0.4 }
+    let pivot = ScreenPoint { x: 0.8, y: -0.3 }
+    let before = camera.offset(pivot)
+    let pinned = camera.center.shifted(before.0, before.1)
+    camera.zoom_at(0.1, pivot, RadiusRange { least: 1.0e-30, most: 2.0 })
+    let after = camera.offset(pivot)
+    let drift = PlanePoint.delta(camera.center.shifted(after.0, after.1), pinned)
+    assert std.f64.hypot(drift.0, drift.1) < camera.radius * 1.0e-9
+    assert (camera.radius / 1.0e-28 - 1.0).abs() < 1.0e-9
+}
+
+test "zoom stops at the world's limits" {
+    let camera = FlatCamera { center: PlanePoint {}, radius: 1.0 }
+    let pivot = ScreenPoint { x: 0.5, y: 0.5 }
+    let range = RadiusRange { least: 0.25, most: 2.0 }
+    camera.zoom_at(1.0e-9, pivot, range)
+    assert camera.radius == 0.25
+    camera.zoom_at(1.0e9, pivot, range)
+    assert camera.radius == 2.0
+}
+
+test "turning keeps the pivot fixed" {
+    let camera = FlatCamera { center: PlanePoint {}, radius: 1.0 }
+    let pivot = ScreenPoint { x: 0.5, y: 0.25 }
+    camera.turn_at(1.2, pivot)
+    let shift = camera.offset(pivot)
+    assert (camera.center.re.to_f64() + shift.0 - 0.5).abs() < 1.0e-12
+    assert (camera.center.im.to_f64() + shift.1 - 0.25).abs() < 1.0e-12
+}
+
+test "reprojection sends a uv to where the same plane point was" {
+    let previous = FlatCamera { center: PlanePoint.from_f64(0.1, 0.2), radius: 0.5, angle: 0.3 }
+    let camera = FlatCamera { center: PlanePoint.from_f64(0.15, 0.1), radius: 0.4, angle: 0.5 }
+    let aspect = 1.5
+    let uniforms = Uniforms {}
+    camera.fill_reprojection(previous, aspect, mut uniforms)
+    let u = 0.2
+    let v = -0.35
+    let past_u = uniforms.reprojection_xx.to_f64() * u + uniforms.reprojection_xy.to_f64() * v
+        + uniforms.reprojection_shift_x.to_f64()
+    let past_v = uniforms.reprojection_yx.to_f64() * u + uniforms.reprojection_yy.to_f64() * v
+        + uniforms.reprojection_shift_y.to_f64()
+    let now = camera.offset(ScreenPoint { x: u * 2.0 * aspect, y: -v * 2.0 })
+    let then = previous.offset(ScreenPoint { x: past_u * 2.0 * aspect, y: -past_v * 2.0 })
+    assert (now.0 + 0.15 - then.0 - 0.1).abs() < 1.0e-6
+    assert (now.1 + 0.1 - then.1 - 0.2).abs() < 1.0e-6
+}
+
+test "a turned solid camera stays orthonormal" {
+    let camera = SolidCamera.look(vec3(0.0, -3.0, 0.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0))
+    for _ in 0..500 { camera.turn(0.031, 0.017, 0.011) }
+    assert camera.ahead.dot(camera.right).abs() < 1.0e-9 && camera.ahead.dot(camera.up).abs() < 1.0e-9
+    assert (camera.up.len() - 1.0).abs() < 1.0e-9
+}
+
+test "locate undoes offset on a rolled camera" {
+    let camera = FlatCamera { center: PlanePoint.from_f64(-0.5, 0.2), radius: 1.0e-6, angle: 0.7 }
+    let shift = camera.offset(ScreenPoint { x: 0.4, y: -0.9 })
+    let found = camera.locate(camera.center.shifted(shift.0, shift.1))
+    assert (found.x - 0.4).abs() < 1.0e-9 && (found.y + 0.9).abs() < 1.0e-9
+}
+
+/// Whether escape counts across the view differ enough to show anything.
+priv fn is_plain(reference: Reference, camera: FlatCamera) -> bool {
+    let low: u64 = 1000000
+    let high: u64 = 0
+    for k in 0..64u64 {
+        let at = ScreenPoint { x: ((k % 8).to_f64() - 3.5) / 2.5, y: ((k / 8).to_f64() - 3.5) / 4.0 }
+        if reference.count_at(camera, at) is .Some(count) {
+            low = std.num.min(low, count)
+            high = std.num.max(high, count)
+        }
+    }
+    high < low + 5
+}
+
+/// Holds a dive at a screen position for 14 seconds; returns how many of the last 40 quarter-second
+/// glances showed next to nothing.
+priv fn dull_glances(world: World, pointer: ScreenPoint) -> u64 {
+    let camera = home_flat(world)
+    let reference = Reference {}
+    let pilot = Pilot {}
+    let input = Input { cursor: pointer, diving: true }
+    let dull: u64 = 0
+    for frame in 0..840u64 {
+        reference.pointer = pointer
+        reference.update(ReferenceTarget { world, camera, aspect: 1.6 }, 60000)
+        let guidance = FlatGuidance { lure: reference.lure, range: RadiusRange { least: 1.0e-30, most: 3.0 } }
+        pilot.fly_flat(input, mut camera, guidance, 1.0 / 60.0)
+        if frame >= 240 && frame % 15 == 0 && is_plain(reference, camera) { dull += 1 }
+    }
+    dull
+}
+
+test "a held dive keeps finding detail, even from empty space" {
+    let xs: [f64; 8] = [1.3, -1.4, 0.0, 1.5, -1.5, 0.0, -1.0, 0.9]
+    let ys: [f64; 8] = [0.8, 0.9, -0.95, 0.0, 0.0, 0.95, -0.9, -0.8]
+    for k in 0..8 {
+        let pointer = ScreenPoint { x: xs[k], y: ys[k] }
+        assert dull_glances(.Mandelbrot, pointer) == 0
+        // Known limit: the last dive meets the smooth underside of the ship for a few seconds.
+        assert dull_glances(.Ship, pointer) <= if k == 7 { 16 } else { 0 }
+    }
+}

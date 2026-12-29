@@ -1,0 +1,181 @@
+/// A sweep probes a grid over the view, spread across frames, to choose the iteration limit, a
+/// longer-lived reference and the lure.
+namespace fractal_flyer
+
+const SWEEP_COLUMNS: u64 = 12
+const SWEEP_ROWS: u64 = 8
+const SWEEP_SIZE: u64 = 96
+/// Iterations a probe costs beyond its loop turns, for budgeting.
+const PROBE_OVERHEAD: u64 = 20
+/// The limit follows this percentile of the escape counts, with half again and this much on top.
+const TYPICAL_PERCENTILE: u64 = 85
+const LIMIT_MARGIN: u64 = 250
+
+pub struct Sweep {
+    /// Escape counts gathered so far.
+    escape_counts: Vec<u64> = []
+    finds: Vec<Find> = []
+    next_sample: u64 = 0
+    completed: u64 = 0
+    longest_count: u64 = 0
+    longest_at: PlanePoint = PlanePoint {}
+}
+
+/// An escaping probe, remembered until its sweep ends.
+@derive(Copy)
+pub struct Find {
+    count: f64
+    at: ScreenPoint
+}
+
+/// How much closer to the pointer beats how much richer.
+const LURE_REACH: f64 = 0.4
+/// Lead a new lure needs before the dive changes its mind.
+const LURE_GRIP: f64 = 0.2
+/// Finds closer than this count as neighbours.
+const NEIGHBOUR_RADIUS: f64 = 0.42
+
+pub fn Sweep.restart(mut sweep: Sweep) {
+    sweep.escape_counts.clear()
+    sweep.finds.clear()
+    sweep.next_sample = 0
+    sweep.longest_count = 0
+}
+
+pub fn Sweep.is_complete(sweep: Sweep) -> bool { sweep.next_sample == SWEEP_SIZE }
+
+/// Screen position of a grid sample. The grid shifts each sweep, so small islands are found sooner
+/// or later.
+priv fn Sweep.sample_at(sweep: Sweep, sample: u64, aspect: f64) -> ScreenPoint {
+    let shift = (sweep.completed % 7).to_f64() / 7.0
+    let column = ((sample % SWEEP_COLUMNS).to_f64() + (0.5 + shift).fract()) / SWEEP_COLUMNS.to_f64()
+    let row = ((sample / SWEEP_COLUMNS).to_f64() + (0.5 + shift * 3.0).fract()) / SWEEP_ROWS.to_f64()
+    ScreenPoint { x: (column * 2.0 - 1.0) * aspect, y: row * 2.0 - 1.0 }
+}
+
+/// Probes grid samples until the budget is spent or the sweep is complete.
+pub fn Reference.probe_view(mut reference: Reference, target: ReferenceTarget, offset: (f64, f64), budget: u64) {
+    let spent: u64 = 0
+    let ceiling = std.num.min(LIMIT_MAX, reference.limit * 2)
+    while spent < budget && reference.sweep.next_sample < SWEEP_SIZE {
+        let at = reference.sweep.sample_at(reference.sweep.next_sample, target.aspect)
+        let shift = target.camera.offset(at)
+        let result = reference.test(offset.0 + shift.0, offset.1 + shift.1, ceiling)
+        spent += result.work + PROBE_OVERHEAD
+        if result.count > reference.sweep.longest_count {
+            reference.sweep.longest_count = result.count
+            reference.sweep.longest_at = target.camera.center.shifted(shift.0, shift.1)
+        }
+        if result.escaped {
+            reference.sweep.escape_counts.push(result.count)
+            reference.sweep.finds.push(Find { count: result.count.to_f64(), at })
+        }
+        reference.sweep.next_sample += 1
+    }
+}
+
+/// How much two escape counts differ, 0..1. Far outside the set 3 against 7 is only a smooth gradient,
+/// so small counts are discounted.
+priv fn contrast(least: f64, most: f64) -> f64 { std.f64.min(((most + 20.0) / (least + 20.0)).ln(), 1.0) }
+
+/// Lowest and highest escape count a sweep saw.
+@derive(Copy)
+priv struct CountRange {
+    low: f64
+    high: f64
+}
+
+priv fn Sweep.count_range(sweep: Sweep) -> CountRange {
+    let low = sweep.finds[0].count
+    let high = low
+    for find in sweep.finds {
+        low = std.f64.min(low, find.count)
+        high = std.f64.max(high, find.count)
+    }
+    CountRange { low, high }
+}
+
+/// How good a dive towards a find would look. Best is structure (neighbouring probes that disagree)
+/// in open surroundings (most of them escape, so it is not the murk beside solid black). Where all is
+/// plain, higher counts win, however far from the pointer: they lead back to the set.
+priv fn Reference.appeal(reference: Reference, candidate: Find, range: CountRange) -> f64 {
+    let neighbours: u64 = 0
+    let least = candidate.count
+    let most = candidate.count
+    for find in reference.sweep.finds {
+        if std.f64.hypot(find.at.x - candidate.at.x, find.at.y - candidate.at.y) < NEIGHBOUR_RADIUS {
+            neighbours += 1
+            least = std.f64.min(least, find.count)
+            most = std.f64.max(most, find.count)
+        }
+    }
+    let structure = contrast(least, most)
+    let openness = std.f64.min(neighbours.to_f64() / 6.0, 1.0)
+    let height = (candidate.count - range.low) / std.f64.max(range.high - range.low, 1.0)
+    let distance = std.f64.hypot(candidate.at.x - reference.pointer.x, candidate.at.y - reference.pointer.y)
+    structure * (0.2 + 0.8 * openness) + (1.0 - structure) * height - LURE_REACH * contrast(range.low, range.high) * distance
+}
+
+/// Whether the present lure is on screen and not clearly beaten by `rival_score`.
+priv fn Reference.keeps_lure(reference: Reference, target: ReferenceTarget, range: CountRange, rival_score: f64) -> bool {
+    let .Some(old) = reference.lure else { return false }
+    let at = target.camera.locate(old)
+    if !(at.x.abs() < 0.9 * target.aspect && at.y.abs() < 0.9) { return false }
+    let .Some(count) = reference.count_at(target.camera, at) else { return false }
+    let score = reference.appeal(Find { count: count.to_f64(), at }, range)
+    score + LURE_GRIP * contrast(range.low, range.high) > rival_score
+}
+
+/// Picks the most appealing find, sticking with the present lure unless clearly beaten.
+priv fn Reference.choose_lure(mut reference: Reference, target: ReferenceTarget) {
+    if reference.sweep.finds.len() == 0 { return }
+    let range = reference.sweep.count_range()
+    let best = reference.sweep.finds[0]
+    let best_score: f64 = -1.0e9
+    for find in reference.sweep.finds {
+        let score = reference.appeal(find, range)
+        if score > best_score {
+            best_score = score
+            best = find
+        }
+    }
+    if reference.keeps_lure(target, range, best_score) { return }
+    let shift = target.camera.offset(best.at)
+    reference.lure = .Some(target.camera.center.shifted(shift.0, shift.1))
+}
+
+/// Iteration budget worth trying at this depth when nothing in view escapes at all.
+priv fn depth_limit(radius: f64) -> u64 {
+    let decades = std.f64.max(0.0, -radius.log10())
+    std.num.min(LIMIT_MAX, (1000.0 + 700.0 * decades).to_u64())
+}
+
+/// The iteration limit the finished sweep asks for.
+priv fn Reference.wanted_limit(mut reference: Reference, radius: f64) -> u64 {
+    let escaped = reference.sweep.escape_counts.len()
+    if escaped == 0 { return std.num.min(reference.limit * 2, depth_limit(radius)) }
+    reference.sweep.escape_counts.sort()
+    // Ignore the longest: a thin channel beside a big black region would push the limit, and the
+    // cost of every black pixel, up for detail nobody can see.
+    let typical = reference.sweep.escape_counts[(escaped - 1) * TYPICAL_PERCENTILE / 100]
+    let wanted = typical + typical / 2 + LIMIT_MARGIN
+    // Many probes stuck at the limit: either solid black or detail not reached yet. Look deeper.
+    let stuck = SWEEP_SIZE - escaped
+    if stuck > SWEEP_SIZE / 5 { return std.num.max(wanted, depth_limit(radius) * stuck / SWEEP_SIZE) }
+    wanted
+}
+
+pub fn Reference.finish_sweep(mut reference: Reference, target: ReferenceTarget) {
+    reference.choose_lure(target)
+    let wanted = reference.wanted_limit(target.camera.radius)
+    let eased = if reference.hold_limit { reference.limit } else { reference.limit - reference.limit / 8 }
+    reference.limit = std.num.clamp(std.num.min(std.num.max(wanted, eased), reference.limit_cap), LIMIT_MIN, LIMIT_MAX)
+    let length = reference.orbits.primary.len()
+    if reference.orbits.primary.escaped && length <= reference.limit && reference.sweep.longest_count > length + length / 50 {
+        let world = reference.world
+        let next = reference.sweep.longest_at
+        reference.aim(world, next, target.julia_constant)
+    }
+    reference.sweep.completed += 1
+    reference.sweep.restart()
+}

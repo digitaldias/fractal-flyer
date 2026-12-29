@@ -1,0 +1,109 @@
+/// What the keys do.
+namespace fractal_flyer
+
+/// Points that escape in fewer iterations than this give only dust as Julia constants.
+const DUSTY_COUNT: u64 = 16
+/// View radius on returning from a Julia set.
+const RETURN_RADIUS: f64 = 0.35
+
+priv fn Session.take_controls(mut session: Session) { session.tour.running = false }
+
+/// Mandelbrot to the Julia set of the point under the cursor.
+priv fn Session.enter_julia(mut session: Session, cursor: ScreenPoint, mut hud: Hud) needs { Cocoa } {
+    let camera = session.view.flat_camera
+    let shift = camera.offset(cursor)
+    let constant = camera.center.shifted(shift.0, shift.1)
+    // Take the nearest interesting point instead of a dusty one.
+    if session.view.reference.count_at(camera, cursor) is .Some(count) && count < DUSTY_COUNT {
+        constant = session.view.reference.lure ?? constant
+    }
+    session.arrive(.Julia)
+    session.view.julia_constant = constant
+    session.view.fade = 0.0
+    hud.say("Julia set of the point you picked")
+}
+
+priv fn Session.leave_julia(mut session: Session, mut hud: Hud) needs { Cocoa } {
+    let constant = session.view.julia_constant
+    session.arrive(.Mandelbrot)
+    session.view.flat_camera = FlatCamera { center: constant, radius: RETURN_RADIUS }
+    session.view.fade = 0.0
+    hud.say("Back on the Mandelbrot set, at c")
+}
+
+priv fn Session.jump_julia(mut session: Session, cursor: ScreenPoint, mut hud: Hud) needs { Cocoa } {
+    session.take_controls()
+    match session.view.world {
+        .Mandelbrot => session.enter_julia(cursor, mut hud)
+        .Julia => session.leave_julia(mut hud)
+        _ => hud.say("J works in Mandelbrot and Julia")
+    }
+}
+
+priv fn Session.cycle_palette(mut session: Session, backwards: bool, mut hud: Hud) needs { Cocoa } {
+    let step = if backwards { session.palette + PALETTE_COUNT - 1 } else { session.palette + 1 }
+    session.palette = step % PALETTE_COUNT
+    hud.say(palette_name(session.palette))
+}
+
+priv fn Session.toggle_tour(mut session: Session, mut hud: Hud) needs { Cocoa } {
+    if session.tour.running {
+        session.take_controls()
+        hud.say("You have the controls")
+    } else {
+        session.start_leg(session.tour.leg + 1)
+        hud.say("Guided tour")
+    }
+}
+
+priv fn Session.toggle_morph(mut session: Session, mut hud: Hud) needs { Cocoa } {
+    if session.view.world is .Mandelbrot | .Ship {
+        hud.say("Morphing works in Julia and the 3D worlds")
+    } else {
+        session.take_controls()
+        session.morph.running = !session.morph.running
+        hud.say(if session.morph.running { "Morphing" } else { "Shape held" })
+    }
+}
+
+/// Closes the key list, or else leaves full screen.
+priv fn Session.escape(mut session: Session, window: AppWindow) needs { Cocoa } {
+    if session.panels.help {
+        session.panels.help = false
+    } else if Cocoa.style_mask(window.window) & STYLE_FULL_SCREEN != 0 {
+        Cocoa.toggle_full_screen(window.window, .None)
+    }
+}
+
+/// Picks a world by its number key.
+priv fn Session.choose_world(mut session: Session, key: u64) {
+    for digit in 0..WORLD_COUNT {
+        if key == KEY_DIGITS[digit] { session.travel_to(WORLDS[digit]) }
+    }
+}
+
+/// Takes the controls and fades over to `world`.
+pub fn Session.travel_to(mut session: Session, world: World) {
+    session.take_controls()
+    session.next_world = .Some(world)
+}
+
+/// Handles one key press. Saving a picture is the render loop's job, so `P` is not here.
+pub fn Session.press(mut session: Session, key: u64, input: Input, mut hud: Hud, window: AppWindow) needs { Cocoa } {
+    session.choose_world(key)
+    match key {
+        KEY_C => session.cycle_palette(input.shift, mut hud)
+        KEY_T => session.toggle_tour(mut hud)
+        KEY_J => session.jump_julia(input.cursor, mut hud)
+        KEY_R => {
+            let world = session.view.world
+            session.travel_to(world)
+        }
+        KEY_SPACE => session.toggle_morph(mut hud)
+        KEY_H => session.panels.help = !session.panels.help
+        KEY_U => session.panels.hidden = !session.panels.hidden
+        KEY_F => Cocoa.toggle_full_screen(window.window, .None)
+        KEY_ESCAPE => session.escape(window)
+        _ => {}
+    }
+}

@@ -1,0 +1,198 @@
+/// The heads-up display: native glass panels floating over the Metal view.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Hud {
+    root: Obj
+    title: Obj
+    formula: Obj
+    depth: Obj
+    story: Obj
+    stats: Obj
+    bar: Obj
+    tabs: [Obj; 6]
+    help: Obj
+    toast: Obj
+    toast_text: Obj
+    size: Extent = Extent { width: 0.0, height: 0.0 }
+    /// Opacity now; eases towards what the moment calls for.
+    alpha: f64 = 0.0
+    help_alpha: f64 = 0.0
+    toast_seconds: f64 = 0.0
+    refresh_seconds: f64 = 0.0
+    /// World whose title and tab are showing; none before the first update.
+    shown_world: u64 = 99
+}
+
+/// The numbers and switches the panels show.
+@derive(Copy)
+pub struct Readout {
+    fps: f64
+    scale: f64
+    speed: f64
+    /// Whether the readout and world bar should be up.
+    shown: bool
+    /// Whether the key list should be up.
+    help: bool
+}
+
+const HELP_WIDTH: f64 = 420.0
+const HELP_HEIGHT: f64 = 388.0
+const TOAST_WIDTH: f64 = 300.0
+const TOAST_HEIGHT: f64 = 38.0
+const BAR_WIDTH: f64 = 660.0
+const BAR_HEIGHT: f64 = 40.0
+const BAR_BOTTOM: f64 = 26.0
+const TAB_WIDTH: f64 = 106.0
+const TAB_INSET: f64 = 12.0
+const LEFT_MARGIN: f64 = 28.0
+
+const LABEL_BRIGHT: f64 = 0.96
+const LABEL_SOFT: f64 = 0.62
+
+const TOAST_SECONDS: f64 = 2.2
+/// Seconds between rewrites of the numbers.
+const REFRESH_SECONDS: f64 = 0.1
+/// Below this opacity a panel counts as gone.
+const INVISIBLE: f64 = 0.01
+
+priv fn open_bar(parent: Obj, mut tabs: [Obj; 6]) -> Obj needs { Cocoa } {
+    let body = plain_view(rect(0.0, 0.0, BAR_WIDTH, BAR_HEIGHT))
+    let style = LabelStyle { size: 12.5, weight: 0.23, alpha: LABEL_SOFT, alignment: ALIGN_CENTER }
+    for i in 0..WORLD_COUNT {
+        let x = TAB_INSET + i.to_f64() * TAB_WIDTH
+        tabs[i] = text_label(body, rect(x, 11.0, TAB_WIDTH, 18.0), style)
+        Cocoa.set_string(tabs[i], ns_string("${i + 1}  ${WORLDS[i].title()}"))
+    }
+    glass(parent, rect(0.0, 0.0, BAR_WIDTH, BAR_HEIGHT), BAR_HEIGHT / 2.0, body)
+}
+
+priv fn open_help(parent: Obj) -> Obj needs { Cocoa } {
+    let body = plain_view(rect(0.0, 0.0, HELP_WIDTH, HELP_HEIGHT))
+    let keys = LabelStyle { size: 13.0, weight: 0.42, alpha: 0.96, alignment: ALIGN_RIGHT }
+    text_column(body, HELP_KEYS, rect(20.0, 18.0, 120.0, HELP_HEIGHT - 40.0), keys)
+    let words = LabelStyle { size: 13.0, weight: 0.0, alpha: 0.82, alignment: ALIGN_LEFT }
+    text_column(body, HELP_WORDS, rect(158.0, 18.0, 250.0, HELP_HEIGHT - 40.0), words)
+    glass(parent, rect(0.0, 0.0, HELP_WIDTH, HELP_HEIGHT), 26.0, body)
+}
+
+/// The toast panel and the label inside it.
+priv fn open_toast(parent: Obj) -> (Obj, Obj) needs { Cocoa } {
+    let body = plain_view(rect(0.0, 0.0, TOAST_WIDTH, TOAST_HEIGHT))
+    let style = LabelStyle { size: 13.0, weight: 0.3, alpha: LABEL_BRIGHT, alignment: ALIGN_CENTER }
+    let text = text_label(body, rect(10.0, 10.0, TOAST_WIDTH - 20.0, 18.0), style)
+    (glass(parent, rect(0.0, 0.0, TOAST_WIDTH, TOAST_HEIGHT), 19.0, body), text)
+}
+
+/// A left-aligned label of the readout; `layout` places it.
+priv fn readout_label(root: Obj, size: f64, weight: f64, alpha: f64) -> Obj needs { Cocoa } {
+    text_label(root, rect(0.0, 0.0, 10.0, 10.0), LabelStyle { size, weight, alpha, alignment: ALIGN_LEFT })
+}
+
+pub fn Hud.open(parent: Obj) -> Hud needs { Cocoa } {
+    let root = plain_view(rect(0.0, 0.0, 10.0, 10.0))
+    Cocoa.add_subview(parent, root)
+    // Labels first: the glass bar has to stack above them.
+    let title = readout_label(root, 34.0, 0.4, LABEL_BRIGHT)
+    let formula = readout_label(root, 14.0, 0.0, LABEL_SOFT)
+    let depth = readout_label(root, 26.0, 0.23, LABEL_BRIGHT)
+    let story = readout_label(root, 13.0, 0.0, 0.78)
+    let stats = readout_label(root, 11.0, 0.0, 0.5)
+    let tabs: [Obj; 6] = [root; 6]
+    let bar = open_bar(root, mut tabs)
+    let help = open_help(parent)
+    let toast = open_toast(parent)
+    Hud {
+        root
+        title
+        formula
+        depth
+        story
+        stats
+        bar
+        tabs
+        help
+        toast: toast.0
+        toast_text: toast.1
+    }
+}
+
+priv fn Hud.layout(mut hud: Hud, size: Extent) needs { Cocoa } {
+    hud.size = size
+    Cocoa.set_frame(hud.root, rect(0.0, 0.0, size.width, size.height))
+    Cocoa.set_frame(hud.title, rect(LEFT_MARGIN, size.height - 86.0, 600.0, 44.0))
+    Cocoa.set_frame(hud.formula, rect(LEFT_MARGIN + 2.0, size.height - 110.0, 600.0, 20.0))
+    // Narrow windows stack the readout above the bar.
+    let base = if size.width < BAR_WIDTH + 620.0 { 84.0 } else { 26.0 }
+    Cocoa.set_frame(hud.depth, rect(LEFT_MARGIN, base + 40.0, 600.0, 34.0))
+    Cocoa.set_frame(hud.story, rect(LEFT_MARGIN + 1.0, base + 20.0, 600.0, 18.0))
+    Cocoa.set_frame(hud.stats, rect(LEFT_MARGIN + 1.0, base, 600.0, 16.0))
+    Cocoa.set_frame(hud.bar, rect((size.width - BAR_WIDTH) / 2.0, BAR_BOTTOM, BAR_WIDTH, BAR_HEIGHT))
+    Cocoa.set_frame(hud.help, rect((size.width - HELP_WIDTH) / 2.0, (size.height - HELP_HEIGHT) / 2.0, HELP_WIDTH, HELP_HEIGHT))
+    Cocoa.set_frame(hud.toast, rect((size.width - TOAST_WIDTH) / 2.0, size.height - 92.0, TOAST_WIDTH, TOAST_HEIGHT))
+}
+
+/// The world whose tab lies under a point, while the bar is up.
+pub fn Hud.tab_at(hud: Hud, x: f64, y: f64) -> Option<World> {
+    let from_first_tab = x - (hud.size.width - BAR_WIDTH) / 2.0 - TAB_INSET
+    let outside = y < BAR_BOTTOM || y > BAR_BOTTOM + BAR_HEIGHT || from_first_tab < 0.0
+        || from_first_tab >= TAB_WIDTH * WORLD_COUNT.to_f64()
+    if hud.alpha < 0.3 || outside { return .None }
+    .Some(WORLDS[(from_first_tab / TAB_WIDTH).to_u64()])
+}
+
+pub fn Hud.say(mut hud: Hud, text: str) needs { Cocoa } {
+    Cocoa.set_string(hud.toast_text, ns_string(text))
+    hud.toast_seconds = TOAST_SECONDS
+}
+
+priv fn set_opacity(panel: Obj, alpha: f64) needs { Cocoa } {
+    Cocoa.set_alpha(panel, alpha)
+    Cocoa.set_hidden(panel, alpha < INVISIBLE)
+}
+
+priv fn Hud.fade(mut hud: Hud, readout: Readout, dt: f64) needs { Cocoa } {
+    hud.alpha += ((if readout.shown { 1.0 } else { 0.0 }) - hud.alpha) * ease(dt, 7.0)
+    hud.help_alpha += ((if readout.help { 1.0 } else { 0.0 }) - hud.help_alpha) * ease(dt, 12.0)
+    hud.toast_seconds -= dt
+    set_opacity(hud.root, hud.alpha)
+    set_opacity(hud.help, hud.help_alpha)
+    set_opacity(hud.toast, std.f64.clamp(hud.toast_seconds * 3.0, 0.0, 1.0))
+}
+
+priv fn Hud.show_world(mut hud: Hud, world: World) needs { Cocoa } {
+    hud.shown_world = world.index()
+    Cocoa.set_string(hud.title, ns_string(world.title()))
+    Cocoa.set_string(hud.formula, ns_string(world.formula()))
+    for i in 0..WORLD_COUNT {
+        Cocoa.set_text_color(hud.tabs[i], white(if i == hud.shown_world { 1.0 } else { 0.55 }))
+    }
+    hud.refresh_seconds = 0.0
+}
+
+priv fn Hud.write_numbers(hud: Hud, view: View, readout: Readout) needs { Cocoa } {
+    let fps = std.text.fmt_f64_fixed(readout.fps, 0)
+    let sharpness = std.text.fmt_f64_fixed(readout.scale * 100.0, 0)
+    if view.world.is_flat() {
+        let zoom = home_flat(view.world).radius / view.flat_camera.radius
+        Cocoa.set_string(hud.depth, ns_string(magnification_text(zoom)))
+        Cocoa.set_string(hud.story, ns_string(size_story(zoom)))
+        let iterations = view.reference.limit
+        Cocoa.set_string(hud.stats, ns_string("$fps fps   ·   $iterations iterations   ·   $sharpness% resolution"))
+    } else {
+        Cocoa.set_string(hud.depth, ns_string("${distance_text(readout.speed)} to the surface"))
+        Cocoa.set_string(hud.story, ns_string("Speed adapts: the closer you get, the finer you fly"))
+        Cocoa.set_string(hud.stats, ns_string("$fps fps   ·   $sharpness% resolution"))
+    }
+}
+
+/// Animates the panels and, ten times a second, rewrites the numbers.
+pub fn Hud.update(mut hud: Hud, view: View, readout: Readout, size: Extent, dt: f64) needs { Cocoa } {
+    if size.width != hud.size.width || size.height != hud.size.height { hud.layout(size) }
+    hud.fade(readout, dt)
+    if hud.shown_world != view.world.index() { hud.show_world(view.world) }
+    hud.refresh_seconds -= dt
+    if hud.refresh_seconds > 0.0 || hud.alpha < INVISIBLE { return }
+    hud.refresh_seconds = REFRESH_SECONDS
+    hud.write_numbers(view, readout)
+}

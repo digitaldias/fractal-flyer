@@ -1,0 +1,84 @@
+/// Building blocks for the native panels: labels and Liquid Glass.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct LabelStyle {
+    size: f64
+    weight: f64
+    alpha: f64
+    alignment: i64
+}
+
+const ALIGN_LEFT: i64 = 0
+const ALIGN_CENTER: i64 = 1
+const ALIGN_RIGHT: i64 = 2
+
+/// The classic HUD blur: its material, blended within the window, always active.
+const MATERIAL_HUD_WINDOW: i64 = 13
+const BLEND_WITHIN_WINDOW: i64 = 1
+const STATE_ACTIVE: i64 = 1
+
+pub fn white(alpha: f64) -> Obj needs { Cocoa } { Cocoa.white(Cocoa.color_class(), 1.0, alpha) }
+
+pub fn plain_view(frame: Rect) -> Obj needs { Cocoa } { Cocoa.init_frame(Cocoa.alloc(Cocoa.view_class()), frame) }
+
+priv fn style_label(label: Obj, frame: Rect, style: LabelStyle) needs { Cocoa } {
+    Cocoa.set_text_color(label, white(style.alpha))
+    Cocoa.set_alignment(label, style.alignment)
+    Cocoa.set_frame(label, frame)
+}
+
+/// A single line with fixed-width digits, readable over busy scenery.
+pub fn text_label(parent: Obj, frame: Rect, style: LabelStyle) -> Obj needs { Cocoa } {
+    let label = Cocoa.retain(Cocoa.label(Cocoa.text_field_class(), ns_string("")))
+    Cocoa.set_font(label, Cocoa.digit_font(Cocoa.font_class(), style.size, style.weight))
+    style_label(label, frame, style)
+    // A soft shadow keeps the text readable over bright scenery.
+    Cocoa.set_wants_layer(label, true)
+    if Cocoa.layer(label) is .Some(layer) {
+        Cocoa.set_shadow_opacity(layer, 0.9)
+        Cocoa.set_shadow_radius(layer, 3.0)
+        Cocoa.set_shadow_offset(layer, Extent { width: 0.0, height: 0.0 })
+    }
+    Cocoa.add_subview(parent, label)
+    label
+}
+
+/// A block of wrapping text.
+pub fn text_column(parent: Obj, text: str, frame: Rect, style: LabelStyle) needs { Cocoa } {
+    let label = Cocoa.wrapping_label(Cocoa.text_field_class(), ns_string(text))
+    Cocoa.set_font(label, Cocoa.system_font(Cocoa.font_class(), style.size, style.weight))
+    style_label(label, frame, style)
+    Cocoa.add_subview(parent, label)
+}
+
+priv fn liquid_glass(class: Obj, frame: Rect, radius: f64, body: Obj) -> Obj needs { Cocoa } {
+    let panel = Cocoa.init_frame(Cocoa.alloc(class), frame)
+    Cocoa.set_corner_radius(panel, radius)
+    Cocoa.set_content_view(panel, body)
+    panel
+}
+
+priv fn blurred_panel(frame: Rect, radius: f64, body: Obj) -> Obj needs { Cocoa } {
+    let panel = Cocoa.init_frame(Cocoa.alloc(Cocoa.effect_class()), frame)
+    Cocoa.set_material(panel, MATERIAL_HUD_WINDOW)
+    Cocoa.set_blending_mode(panel, BLEND_WITHIN_WINDOW)
+    Cocoa.set_state(panel, STATE_ACTIVE)
+    Cocoa.set_wants_layer(panel, true)
+    if Cocoa.layer(panel) is .Some(layer) {
+        Cocoa.set_corner_radius(layer, radius)
+        Cocoa.set_masks(layer, true)
+    }
+    Cocoa.add_subview(panel, body)
+    panel
+}
+
+/// Liquid Glass where the system has it, the classic HUD blur elsewhere. `body` fills the panel.
+pub fn glass(parent: Obj, frame: Rect, radius: f64, body: Obj) -> Obj needs { Cocoa } {
+    let panel = match optional_class(c"NSGlassEffectView") {
+        .Some(class) => liquid_glass(class, frame, radius, body)
+        .None => blurred_panel(frame, radius, body)
+    }
+    Cocoa.add_subview(parent, panel)
+    panel
+}

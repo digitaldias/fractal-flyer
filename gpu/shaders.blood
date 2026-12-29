@@ -1,0 +1,7 @@
+/// Every Metal kernel in the app, compiled at launch.
+///
+/// `scene` renders one jittered, possibly low-resolution sample per pixel; `resolve` accumulates
+/// those into a sharp full-resolution history; `bloom` picks the highlights; `present` grades.
+namespace fractal_flyer
+
+pub fn shader_source() -> str { "$SHADER_COMMON$SHADER_FLAT$SHADER_SOLID$SHADER_KERNELS" }

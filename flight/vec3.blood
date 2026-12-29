@@ -1,0 +1,17 @@
+/// Plain 3D vector maths.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Vec3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+pub fn vec3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.scale(a: Vec3, factor: f64) -> Vec3 { vec3(a.x * factor, a.y * factor, a.z * factor) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn Vec3.len(a: Vec3) -> f64 { a.dot(a).sqrt() }
+pub fn Vec3.unit(a: Vec3) -> Vec3 { a.scale(1.0 / std.f64.max(a.len(), 1.0e-12)) }
+pub fn Vec3.mix(a: Vec3, b: Vec3, amount: f64) -> Vec3 { a.scale(1.0 - amount).add(b.scale(amount)) }

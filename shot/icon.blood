@@ -1,0 +1,59 @@
+/// Frames the black hole in a macOS icon tile, with rim light and drop shadow.
+namespace fractal_flyer
+
+/// Supersamples per pixel, on each side.
+const ICON_SAMPLES: u64 = 3
+/// Apple's grid: an 824 pixel tile on a 1024 pixel canvas.
+const TILE_REACH: f64 = 412.0 / 512.0
+
+/// Rounded-tile distance: below 1 inside the shape macOS uses for icons.
+priv fn tile(x: f64, y: f64) -> f64 { (x.abs().pow(5.0) + y.abs().pow(5.0)).pow(0.2) }
+
+/// Tile coordinates of a canvas position in pixels.
+priv fn tile_position(column: f64, row: f64, half_size: f64) -> ScreenPoint {
+    ScreenPoint { x: (column / half_size - 1.0) / TILE_REACH, y: (1.0 - row / half_size) / TILE_REACH }
+}
+
+/// Colour of one sample inside the tile.
+priv fn tile_color(at: ScreenPoint, edge: f64) -> Rgb {
+    let light = black_hole_light(at.x, at.y)
+    // Glass rim, lit from above.
+    let rim = smooth_step(0.975, 0.995, edge) * (0.10 + 0.55 * smooth_step(-0.2, 1.0, at.y))
+    let mapped = Rgb { r: tone_map(light.r), g: tone_map(light.g), b: tone_map(light.b) }
+    mapped.plus(Rgb { r: 1.0, g: 0.9, b: 1.0 }, rim * 0.6)
+}
+
+priv fn push_pixel(mut pixels: Vec<u8>, px: u64, py: u64, half_size: f64) {
+    let n = ICON_SAMPLES
+    let sum = Rgb {}
+    let covered: f64 = 0.0
+    for s in 0..n * n {
+        let column = px.to_f64() + ((s % n).to_f64() + 0.5) / n.to_f64()
+        let row = py.to_f64() + ((s / n).to_f64() + 0.5) / n.to_f64()
+        let at = tile_position(column, row, half_size)
+        let edge = tile(at.x, at.y)
+        if edge >= 1.0 { continue }
+        covered += 1.0
+        sum = sum.plus(tile_color(at, edge), 1.0)
+    }
+    let center = tile_position(px.to_f64() + 0.5, py.to_f64() + 0.5, half_size)
+    let shadow = 0.42 * (1.0 - smooth_step(0.96, 1.13, tile(center.x, center.y + 0.025)))
+    let opaque = covered / (n * n).to_f64()
+    let alpha = opaque + (1.0 - opaque) * shadow
+    let weight = if alpha > 0.0 { opaque / alpha / std.f64.max(covered, 1.0) } else { 0.0 }
+    for channel in [sum.r * weight, sum.g * weight, sum.b * weight, alpha] {
+        pixels.push((channel.clamp(0.0, 1.0) * 255.0 + 0.5).to_u8())
+    }
+}
+
+/// RGBA pixels of the icon at `size` by `size`.
+pub fn render_icon(size: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let half_size = size.to_f64() / 2.0
+    for py in 0..size {
+        for px in 0..size {
+            push_pixel(mut pixels, px, py, half_size)
+        }
+    }
+    pixels
+}

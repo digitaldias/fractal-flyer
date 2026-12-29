@@ -1,0 +1,59 @@
+/// Linear-light colour and the curves the icon is painted with.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Rgb {
+    r: f64 = 0.0
+    g: f64 = 0.0
+    b: f64 = 0.0
+}
+
+/// `base` plus `weight` times `light`.
+pub fn Rgb.plus(base: Rgb, light: Rgb, weight: f64) -> Rgb {
+    Rgb { r: base.r + light.r * weight, g: base.g + light.g * weight, b: base.b + light.b * weight }
+}
+
+pub fn Rgb.times(color: Rgb, factor: f64) -> Rgb { Rgb { r: color.r * factor, g: color.g * factor, b: color.b * factor } }
+
+/// 0 below `from`, 1 above `to`, smooth in between.
+pub fn smooth_step(from: f64, to: f64, x: f64) -> f64 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn bell(x: f64, center: f64, width: f64) -> f64 {
+    let t = (x - center) / width
+    (-t * t).exp()
+}
+
+priv fn hash(n: f64) -> f64 {
+    let x = (n * 127.1 + 311.7).sin() * 43758.5453
+    x - x.floor()
+}
+
+/// Smooth 1D noise, 0..1.
+priv fn noise(x: f64) -> f64 {
+    let cell = x.floor()
+    let t = x - cell
+    let blend = t * t * (3.0 - 2.0 * t)
+    hash(cell) * (1.0 - blend) + hash(cell + 1.0) * blend
+}
+
+/// Fine concentric grooves, like the rings of Saturn.
+pub fn grooves(x: f64) -> f64 { 0.45 + 0.35 * noise(x * 9.0) + 0.3 * noise(x * 23.0 + 7.0) + 0.2 * noise(x * 61.0 + 3.0) }
+
+/// Glowing gas from ember violet (0) through gold to blue-white (1).
+pub fn heat(temperature: f64) -> Rgb {
+    let x = temperature.clamp(0.0, 1.0)
+    Rgb {
+        r: 0.16 + 1.5 * smooth_step(0.05, 0.5, x)
+        g: 0.02 + 0.55 * smooth_step(0.25, 0.7, x) + 0.75 * smooth_step(0.6, 1.0, x)
+        b: 0.30 * (1.0 - smooth_step(0.2, 0.55, x)) + 0.06 + 1.25 * smooth_step(0.68, 1.0, x)
+    }
+}
+
+/// Filmic tone curve for one channel.
+pub fn tone_map(x: f64) -> f64 {
+    let exposed = 1.0 - (-x * 1.35).exp()
+    std.f64.max(exposed, 0.0).pow(1.0 / 2.0)
+}

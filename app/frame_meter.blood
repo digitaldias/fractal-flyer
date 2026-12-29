@@ -1,0 +1,56 @@
+/// Frame statistics for `bench`.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct FrameSample {
+    milliseconds: f64
+    gpu_ms: f64
+    scale: f64
+    leg: u64
+}
+
+pub struct FrameMeter {
+    samples: Vec<FrameSample> = []
+}
+
+/// Legs with fewer frames than this are left out of the report.
+const MIN_SAMPLES: u64 = 10
+
+pub fn FrameMeter.add(mut meter: FrameMeter, sample: FrameSample) { meter.samples.push(sample) }
+
+priv fn mean(values: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for value in values { sum += value }
+    sum / std.f64.max(values.len().to_f64(), 1.0)
+}
+
+/// Frame rate, slowest one percent, GPU time and resolution for one leg.
+priv fn FrameMeter.leg_line(meter: FrameMeter, index: u64) -> Option<str> {
+    let frames: Vec<f64> = []
+    let gpu_times: Vec<f64> = []
+    let scales: Vec<f64> = []
+    for sample in meter.samples {
+        if sample.leg == index {
+            frames.push(sample.milliseconds)
+            gpu_times.push(sample.gpu_ms)
+            scales.push(sample.scale)
+        }
+    }
+    if frames.len() < MIN_SAMPLES { return .None }
+    let average = mean(frames)
+    frames.sort_by { a, b => if a < b { Ordering.Less } else { Ordering.Greater } }
+    let slowest = std.text.fmt_f64_fixed(frames[frames.len() * 99 / 100], 1)
+    let fps = std.text.fmt_f64_fixed(1000.0 / average, 1)
+    let gpu_text = std.text.fmt_f64_fixed(mean(gpu_times), 2)
+    let scale_text = std.text.fmt_f64_fixed(mean(scales) * 100.0, 0)
+    .Some("leg $index ${leg(index).world.title()}: $fps fps, 1% slowest $slowest ms, gpu $gpu_text ms, scale $scale_text%\n")
+}
+
+/// One line per tour leg.
+pub fn FrameMeter.report(meter: FrameMeter) -> str {
+    let report = ""
+    for index in 0..LEG_COUNT {
+        if meter.leg_line(index) is .Some(line) { report.push(line) }
+    }
+    report
+}

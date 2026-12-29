@@ -1,0 +1,179 @@
+/// The state of a running session, and how it advances from one frame to the next.
+namespace fractal_flyer
+
+pub struct Session {
+    view: View
+    pilot: Pilot = Pilot {}
+    pacer: FramePacer = FramePacer {}
+    palette: u64 = 1
+    tour: TourProgress = TourProgress {}
+    /// Where a world change is heading while the picture fades out.
+    next_world: Option<World> = .None
+    morph: Morphing = Morphing {}
+    panels: Panels = Panels {}
+}
+
+@derive(Copy)
+pub struct TourProgress {
+    running: bool = true
+    leg: u64 = 0
+    seconds: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Morphing {
+    running: bool = false
+    seconds: f64 = 0.0
+}
+
+/// Which overlays the user asked for.
+@derive(Copy)
+pub struct Panels {
+    help: bool = false
+    hidden: bool = false
+    /// Seconds since anyone touched anything.
+    idle: f64 = 0.0
+}
+
+/// What the picture looked like before a step, to tell whether it changed.
+@derive(Copy)
+priv struct Snapshot {
+    flat_camera: FlatCamera
+    solid_camera: SolidCamera
+    julia_constant: PlanePoint
+    morph: f64
+    fade: f64
+    colors: [f32; 32]
+}
+
+/// Smallest palette change worth a redraw.
+const COLOR_CHANGE: f32 = 0.0004
+/// Fade per second when leaving a world, and when arriving.
+const FADE_OUT_RATE: f64 = 4.0
+const FADE_IN_RATE: f64 = 2.2
+/// Radians per second a morphing Julia constant circles.
+const JULIA_MORPH_RATE: f64 = 0.09
+/// Radians per second the shape of a solid world cycles.
+const SOLID_MORPH_RATE: f64 = 0.35
+const MAX_FLAT_RADIUS: f64 = 3.0
+
+pub fn Session.start_leg(mut session: Session, index: u64) {
+    session.tour = TourProgress { running: true, leg: index % LEG_COUNT }
+    session.pilot.halt()
+    let current = leg(session.tour.leg)
+    session.palette = current.palette
+    enter_leg(current, mut session.view)
+}
+
+/// Jumps to a world's home view.
+pub fn Session.arrive(mut session: Session, world: World) {
+    session.view.world = world
+    session.view.flat_camera = home_flat(world)
+    session.view.solid_camera = home_solid(world)
+    session.view.morph = home_morph(world, 0.0)
+    session.view.julia_constant = julia_at(JULIA_HOME)
+    session.morph = Morphing {}
+    session.pilot.halt()
+}
+
+priv fn Session.snapshot(session: Session) -> Snapshot {
+    Snapshot {
+        flat_camera: session.view.flat_camera
+        solid_camera: session.view.solid_camera
+        julia_constant: session.view.julia_constant
+        morph: session.view.morph
+        fade: session.view.fade
+        colors: session.view.colors
+    }
+}
+
+priv fn colors_differ(before: [f32; 32], after: [f32; 32]) -> bool {
+    for k in 0..32 {
+        if (before[k] - after[k]).abs() > COLOR_CHANGE { return true }
+    }
+    false
+}
+
+priv fn Session.differs_from(session: Session, before: Snapshot) -> bool {
+    let flat = session.view.flat_camera
+    let solid = session.view.solid_camera
+    colors_differ(before.colors, session.view.colors)
+        || flat.center != before.flat_camera.center
+        || flat.radius != before.flat_camera.radius
+        || flat.angle != before.flat_camera.angle
+        || before.julia_constant != session.view.julia_constant
+        || before.morph != session.view.morph
+        || before.fade != session.view.fade
+        || solid.eye.sub(before.solid_camera.eye).len() > 0.0
+        || solid.ahead.sub(before.solid_camera.ahead).len() > 1.0e-9
+        || solid.up.sub(before.solid_camera.up).len() > 1.0e-9
+}
+
+priv fn Session.fly_tour(mut session: Session, dt: f64) {
+    session.tour.seconds += dt
+    let current = leg(session.tour.leg)
+    if session.tour.seconds >= current.seconds {
+        let next = session.tour.leg + 1
+        session.start_leg(next)
+        current = leg(session.tour.leg)
+    }
+    let seconds = session.tour.seconds
+    fly_leg(current, mut session.view, seconds)
+}
+
+/// Fades out before a world change and back in after it.
+priv fn Session.change_world(mut session: Session, dt: f64) {
+    if session.next_world is .Some(world) {
+        session.view.fade -= dt * FADE_OUT_RATE
+        if session.view.fade <= 0.0 {
+            session.view.fade = 0.0
+            session.arrive(world)
+            session.next_world = .None
+        }
+    } else {
+        session.view.fade = std.f64.min(1.0, session.view.fade + dt * FADE_IN_RATE)
+    }
+}
+
+priv fn Session.fly_free(mut session: Session, input: Input, clearance: f64, dt: f64) {
+    if session.view.world.is_flat() {
+        let range = RadiusRange { least: session.view.world.min_radius(), most: MAX_FLAT_RADIUS }
+        let guidance = FlatGuidance { lure: session.view.reference.lure, range }
+        session.pilot.fly_flat(input, mut session.view.flat_camera, guidance, dt)
+    } else {
+        session.pilot.fly_solid(input, mut session.view.solid_camera, clearance, dt)
+    }
+}
+
+priv fn Session.advance_morph(mut session: Session, dt: f64) {
+    session.morph.seconds += dt
+    if session.view.world is .Julia {
+        let constant = session.view.julia_constant
+        let re = constant.re.to_f64()
+        let im = constant.im.to_f64()
+        let angle = std.f64.atan2(im, re) + dt * JULIA_MORPH_RATE
+        let size = std.f64.hypot(re, im)
+        session.view.julia_constant = PlanePoint.from_f64(size * angle.cos(), size * angle.sin())
+    } else {
+        session.view.morph = home_morph(session.view.world, session.morph.seconds * SOLID_MORPH_RATE)
+    }
+}
+
+/// Advances everything by `dt`. Returns true when the picture changed.
+pub fn Session.step(mut session: Session, input: Input, clearance: f64, dt: f64) -> bool {
+    let before = session.snapshot()
+    if session.tour.running && input.is_steering() {
+        session.tour.running = false
+        session.view.fade = 1.0
+    }
+    if session.tour.running {
+        session.fly_tour(dt)
+    } else {
+        session.change_world(dt)
+        session.fly_free(input, clearance, dt)
+        if session.morph.running { session.advance_morph(dt) }
+    }
+    let palette = session.palette
+    ease_palette(mut session.view.colors, palette, ease(dt, 3.0).to_f32())
+    session.differs_from(before)
+}

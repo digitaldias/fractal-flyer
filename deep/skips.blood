@@ -1,0 +1,99 @@
+/// Bilinear approximation: while a pixel's difference `d` from the reference is tiny, `2^k`
+/// iterations collapse into `d → A·d + B·dc`. The table is a binary tree over the reference orbit
+/// and turns thousands of iterations per pixel into dozens.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Skip {
+    ax: f64
+    ay: f64
+    bx: f64
+    by: f64
+    /// Valid while `max(|dx|, |dy|)` stays below this.
+    reach: f64
+}
+
+pub struct SkipTable {
+    /// Entry `j` of level `k` starts at orbit index `1 + j·2^k` and covers `2^k` steps.
+    entries: Vec<Skip> = []
+    /// Where each level starts in `entries`; one extra item marks the end.
+    starts: Vec<u64> = []
+    /// Largest `|dc|` the reaches were computed for.
+    span: f64 = 0.0
+}
+
+/// Relative error allowed per skipped step.
+const SKIP_EPSILON: f64 = 0.0001
+/// Above any possible reach (orbits that matter stay within |z| < 8).
+const SKIP_CEILING: f64 = 0.0008
+/// Levels below this are not worth the table lookup.
+const SKIP_MIN_LEVEL: u64 = 2
+/// Shorter orbits are not worth a table.
+const SKIP_MIN_ORBIT: u64 = 16
+
+pub fn SkipTable.levels(table: SkipTable) -> u64 { if table.starts.len() == 0 { 0 } else { table.starts.len() - 1 } }
+
+pub fn SkipTable.build(orbit: Orbit, span: f64) -> SkipTable {
+    let table = SkipTable { span }
+    if orbit.len() < SKIP_MIN_ORBIT { return table }
+    let count = orbit.len() - 2
+    table.entries.reserve(count * 2)
+    table.starts.push(0)
+    for i in 0..count {
+        table.entries.push(single_step(orbit.re[i + 1], orbit.im[i + 1]))
+    }
+    let from: u64 = 0
+    while count >= 2 {
+        let start = table.entries.len()
+        table.starts.push(start)
+        for j in 0..count / 2 {
+            let first = table.entries[from + 2 * j]
+            let second = table.entries[from + 2 * j + 1]
+            table.entries.push(merge(first, second, span))
+        }
+        from = start
+        count = count / 2
+    }
+    table.starts.push(table.entries.len())
+    table
+}
+
+/// The map for one iteration around the orbit value `x + iy`.
+priv fn single_step(x: f64, y: f64) -> Skip {
+    let reach = std.f64.min(SKIP_EPSILON * std.f64.hypot(x, y), SKIP_CEILING)
+    Skip { ax: 2.0 * x, ay: 2.0 * y, bx: 1.0, by: 0.0, reach }
+}
+
+/// Composes two consecutive maps into one.
+priv fn merge(first: Skip, second: Skip, span: f64) -> Skip {
+    let growth = std.f64.hypot(first.ax, first.ay)
+    let room = (second.reach - std.f64.hypot(first.bx, first.by) * span) / std.f64.max(growth, 1.0e-300)
+    Skip {
+        ax: second.ax * first.ax - second.ay * first.ay
+        ay: second.ax * first.ay + second.ay * first.ax
+        bx: second.ax * first.bx - second.ay * first.by + second.bx
+        by: second.ax * first.by + second.ay * first.bx + second.by
+        reach: std.f64.max(0.0, std.f64.min(first.reach, room))
+    }
+}
+
+/// The longest valid jump from orbit index `index`, or 0.
+pub fn SkipTable.longest_jump(table: SkipTable, index: u64, delta_size: f64, steps_left: u64) -> u64 {
+    if index == 0 || delta_size >= SKIP_CEILING || table.starts.len() == 0 { return 0 }
+    let at = index - 1
+    let top = std.num.min(at.trailing_zeros(), table.levels() - 1)
+    let best: u64 = 0
+    // Reach only shrinks with length: climb until the first miss.
+    for level in SKIP_MIN_LEVEL..=top {
+        let i = table.starts[level] + (at >> level)
+        let steps: u64 = 1 << level
+        if i >= table.starts[level + 1] || steps > steps_left || delta_size >= table.entries[i].reach { break }
+        best = steps
+    }
+    best
+}
+
+pub fn SkipTable.entry(table: SkipTable, index: u64, steps: u64) -> Skip {
+    let level = steps.trailing_zeros()
+    table.entries[table.starts[level] + ((index - 1) >> level)]
+}

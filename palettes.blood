@@ -1,0 +1,40 @@
+/// Colour schemes: eight sRGB stops each, sampled as a closed loop.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Palette {
+    stops: [u32; 8]
+}
+
+const PALETTE_COUNT: u64 = 7
+
+const PALETTES: [Palette; 7] = [
+    Palette { stops: [0x04061c, 0x0b2a6f, 0x1f78d1, 0x9fe3ff, 0xfff6d8, 0xffb52e, 0xb8430f, 0x2a0a1e] }
+    Palette { stops: [0x05030f, 0x3b0a57, 0xa3176f, 0xf2545b, 0xffb35c, 0xfff1c1, 0x5fb7a8, 0x12354f] }
+    Palette { stops: [0x020c12, 0x03414a, 0x0f9b8e, 0x9cf6c5, 0xf4ffe0, 0x8bc34a, 0x1d6b4f, 0x07222b] }
+    Palette { stops: [0x080203, 0x5a0a06, 0xc92a0c, 0xff8a1f, 0xffe08a, 0xfffaf0, 0x8a5a44, 0x240d0c] }
+    Palette { stops: [0x03061a, 0x1b2a6b, 0x5b5bd6, 0xb79cff, 0xfde8ff, 0xff9ecb, 0xa83279, 0x260b38] }
+    Palette { stops: [0x05080d, 0x1d2b3a, 0x4f6d7a, 0xc0d6df, 0xffffff, 0xe8c39e, 0x9c6644, 0x241a17] }
+    Palette { stops: [0x00080f, 0x003b73, 0x00b4d8, 0xcaf9ff, 0xff4fd8, 0x7209b7, 0x2a0a6b, 0x07021c] }
+]
+
+const PALETTE_NAMES: [str; 7] = ["Dusk Gold", "Coral Reef", "Aurora", "Ember", "Orchid", "Porcelain", "Neon Tide"]
+
+pub fn palette_name(index: u64) -> str { PALETTE_NAMES[index % PALETTE_COUNT].clone() }
+
+/// One colour channel of a packed sRGB value, in linear light.
+priv fn linear_channel(packed: u32, shift: u32) -> f32 {
+    let value = ((packed >> shift) & 255).to_f32() / 255.0
+    if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).pow(2.4) }
+}
+
+/// Moves `colors` (linear RGB with padding, as the shader wants it) towards a palette by `amount`.
+pub fn ease_palette(mut colors: [f32; 32], index: u64, amount: f32) {
+    let palette = PALETTES[index % PALETTE_COUNT]
+    for stop in 0..8 {
+        for channel in 0..3 {
+            let goal = linear_channel(palette.stops[stop], 16 - 8 * channel.to_u32())
+            colors[stop * 4 + channel] += (goal - colors[stop * 4 + channel]) * amount
+        }
+    }
+}

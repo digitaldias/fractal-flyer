@@ -1,0 +1,44 @@
+/// Offscreen rendering: one converged frame, no window.
+namespace fractal_flyer
+
+/// How big, how many accumulated samples, and at what fraction of the size to render the scene.
+@derive(Copy)
+pub struct StillSpec {
+    size: PixelSize
+    samples: u64
+    scale: f64 = 1.0
+}
+
+/// Updates the reference enough times to finish every sweep it needs.
+const SETTLING_UPDATES: u64 = 60
+const STILL_PROBE_BUDGET: u64 = 4000000
+
+priv fn settle_reference(mut view: View, mut gpu: Gpu, aspect: f64) needs { Cocoa } {
+    for _ in 0..SETTLING_UPDATES {
+        let target = ReferenceTarget { world: view.world, camera: view.flat_camera, julia_constant: view.julia_constant, aspect }
+        view.reference.update(target, STILL_PROBE_BUDGET)
+    }
+    view.upload(mut gpu)
+}
+
+/// Renders `view` as sRGB bytes.
+pub fn render_still(mut view: View, mut gpu: Gpu, spec: StillSpec) -> Vec<u8> needs { Cocoa } {
+    let size = spec.size
+    if view.world.is_flat() { settle_reference(mut view, mut gpu, size.width.to_f64() / size.height.to_f64()) }
+    let _ = gpu.resize(size)
+    let target = gpu.readable_target(size)
+    for i in 0..spec.samples {
+        let pool = Cocoa.pool_push()
+        let uniforms = view.uniforms(view.cameras(), size, spec.scale)
+        uniforms.jitter(i + 1)
+        uniforms.has_history = if i > 0 { 1.0 } else { 0.0 }
+        uniforms.max_weight = 64.0
+        let commands = gpu.encode(uniforms, target, true)
+        gpu.submit(commands)
+        Cocoa.pool_pop(pool)
+    }
+    gpu.finish()
+    let rgb = read_rgb(target, size)
+    Cocoa.release(target)
+    rgb
+}

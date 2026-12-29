@@ -1,0 +1,52 @@
+/// The six worlds you can fly through, and how each one iterates.
+namespace fractal_flyer
+
+@derive(Copy, Eq)
+pub enum World { Mandelbrot, Julia, Ship, Bulb, Box, Cathedral }
+
+const WORLD_COUNT: u64 = 6
+const WORLDS: [World; 6] = [World.Mandelbrot, World.Julia, World.Ship, World.Bulb, World.Box, World.Cathedral]
+
+pub fn World.index(world: World) -> u64 {
+    match world {
+        .Mandelbrot => 0
+        .Julia => 1
+        .Ship => 2
+        .Bulb => 3
+        .Box => 4
+        .Cathedral => 5
+    }
+}
+
+/// Flat worlds are escape-time planes with a deep-zoom camera; the rest are ray-marched solids.
+pub fn World.is_flat(world: World) -> bool { world is .Mandelbrot | .Julia | .Ship }
+
+pub fn World.title(world: World) -> str {
+    match world {
+        .Mandelbrot => "Mandelbrot"
+        .Julia => "Julia"
+        .Ship => "Burning Ship"
+        .Bulb => "Mandelbulb"
+        .Box => "Mandelbox"
+        .Cathedral => "Apollonian"
+    }
+}
+
+pub fn World.formula(world: World) -> str {
+    match world {
+        .Mandelbrot => "z → z² + c"
+        .Julia => "z → z² + c,  c held still"
+        .Ship => "z → (|x| + i|y|)² + c"
+        .Bulb => "v → v⁸ + c  in three dimensions"
+        .Box => "fold the box, fold the ball, repeat"
+        .Cathedral => "endless spheres packed between spheres"
+    }
+}
+
+/// Smallest half-height of the view, in plane units, that still renders without `f32` underflow.
+pub fn World.min_radius(world: World) -> f64 {
+    match world {
+        .Ship => 1.0e-18
+        _ => 1.0e-30
+    }
+}

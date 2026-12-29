@@ -1,0 +1,87 @@
+/// The picture on the icon: the Mandelbrot set as a black hole. Its accretion disk follows the set's
+/// own field lines, so the light bends around the silhouette the way gravity would bend it.
+namespace fractal_flyer
+
+@derive(Copy)
+priv struct SetField {
+    inside: bool
+    /// Potential: 0 on the set, growing outwards.
+    height: f64 = 0.0
+    /// Estimated distance to the set.
+    distance: f64 = 0.0
+}
+
+const FIELD_ITERATIONS: u64 = 220
+
+priv fn set_field(cx: f64, cy: f64) -> SetField {
+    // Main cardioid and period-2 bulb.
+    let q = (cx - 0.25) * (cx - 0.25) + cy * cy
+    if q * (q + cx - 0.25) < 0.25 * cy * cy || (cx + 1.0) * (cx + 1.0) + cy * cy < 0.0625 {
+        return SetField { inside: true }
+    }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let dx: f64 = 0.0
+    let dy: f64 = 0.0
+    let half_power: f64 = 1.0
+    for _ in 0..FIELD_ITERATIONS {
+        let next_dx = 2.0 * (x * dx - y * dy) + 1.0
+        dy = 2.0 * (x * dy + y * dx)
+        dx = next_dx
+        let next_x = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = next_x
+        half_power *= 0.5
+        let size = x * x + y * y
+        if size > 1.0e8 {
+            let ln = 0.5 * size.ln()
+            let distance = 2.0 * size.sqrt() * ln / std.f64.hypot(dx, dy)
+            return SetField { inside: false, height: ln * half_power, distance }
+        }
+    }
+    SetField { inside: true }
+}
+
+/// Deep space with a faint violet haze.
+priv fn background(x: f64, y: f64) -> Rgb {
+    let from_center = std.f64.hypot(x, y)
+    Rgb { r: 0.0015, g: 0.0012, b: 0.008 }.plus(Rgb { r: 0.022, g: 0.004, b: 0.085 }, bell(from_center, 0.0, 0.8))
+}
+
+/// The far side of the disk, bent up and over the set by its gravity, and the glow at its edge.
+priv fn lensed_light(behind: Rgb, field: SetField, boost: f64) -> Rgb {
+    let height = field.height
+    let ring = bell(height, 0.105, 0.030) * grooves(height * 9.0)
+    let light = behind.plus(heat(0.52 + 0.30 * bell(height, 0.088, 0.022) * boost), 1.15 * ring * boost)
+    light = light.plus(Rgb { r: 0.95, g: 0.13, b: 0.10 }, 0.30 * bell(height, 0.15, 0.055) * grooves(height * 9.0) * boost)
+    light = light.plus(Rgb { r: 0.30, g: 0.03, b: 0.55 }, 0.22 * bell(height, 0.24, 0.13) * boost)
+    // Photon ring: the filigree itself burns.
+    light = light.plus(Rgb { r: 1.0, g: 0.62, b: 0.30 }, 2.2 * (-field.distance / 0.009).exp() * boost)
+    light.plus(Rgb { r: 1.0, g: 0.24, b: 0.07 }, 0.34 * (-field.distance / 0.05).exp() * boost)
+}
+
+/// The disk proper, seen almost edge-on and slightly banked, laid over `behind`.
+priv fn with_disk(behind: Rgb, x: f64, y: f64, hidden_behind_set: bool) -> Rgb {
+    let bank: f64 = -0.24
+    let across = x * bank.cos() + (y + 0.17) * bank.sin()
+    let above = (y + 0.17) * bank.cos() - x * bank.sin()
+    let radius = std.f64.hypot(across, above / 0.19)
+    let front = above < 0.0
+    if !front && hidden_behind_set { return behind }
+    // Matter racing towards us on the left is brighter and hotter.
+    let boost = 1.0 - 0.55 * x
+    let body = smooth_step(0.54, 0.62, radius) * (1.0 - smooth_step(0.74, 1.04, radius))
+    let hot = std.f64.max(1.04 - radius, 0.0) / 0.5
+    let density = body * (if front { 1.0 } else { 0.6 })
+    let gas = heat(0.34 + 0.62 * hot * boost * 0.85).times(grooves(radius * 5.0) * (0.5 + 1.3 * hot * hot) * boost)
+    behind.times(1.0 - 0.95 * density).plus(gas, 1.3 * density)
+}
+
+/// Light arriving at tile position `x`, `y`, both in -1..1 with y up.
+pub fn black_hole_light(x: f64, y: f64) -> Rgb {
+    // The set stands upright, antenna up.
+    let field = set_field(-0.60 - (y + 0.02) * 1.70, x * 1.70)
+    let boost = 1.0 - 0.55 * x
+    let beyond = if field.inside { Rgb {} } else { lensed_light(background(x, y), field, boost) }
+    with_disk(beyond, x, y, field.inside)
+}

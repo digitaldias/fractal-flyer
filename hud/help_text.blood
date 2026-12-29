@@ -1,0 +1,50 @@
+/// The two columns of the key list, line for line.
+namespace fractal_flyer
+
+const HELP_KEYS: str = """
+    W   S
+    A   D
+    Q   E
+    Arrows
+    Shift
+    Drag
+    Scroll, pinch
+    Right button
+    Double-click
+
+    1 – 6
+    J
+    Space
+    C
+    R
+
+    T
+    F
+    P
+    U
+    H
+    """
+
+const HELP_WORDS: str = """
+    dive in, climb out
+    slide sideways
+    roll
+    pan, or look around in 3D
+    fly faster
+    pan, or look around in 3D
+    zoom at the cursor
+    hold to dive
+    plunge
+
+    choose a world
+    Mandelbrot ↔ Julia under the cursor
+    morph the shape
+    next palette
+    back to the start
+
+    guided tour
+    full screen
+    save a picture
+    hide everything
+    close this
+    """

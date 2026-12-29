@@ -1,0 +1,72 @@
+/// The camera over a flat world: a 256-bit centre, a half-height and a turn.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct FlatCamera {
+    center: PlanePoint
+    /// Half the view's height in plane units.
+    radius: f64
+    angle: f64 = 0.0
+}
+
+/// The radii a zoom may not pass.
+@derive(Copy)
+pub struct RadiusRange {
+    least: f64
+    most: f64
+}
+
+/// Plane offset of a screen position from the centre.
+pub fn FlatCamera.offset(camera: FlatCamera, at: ScreenPoint) -> (f64, f64) {
+    let cosine = camera.angle.cos()
+    let sine = camera.angle.sin()
+    ((at.x * cosine - at.y * sine) * camera.radius, (at.x * sine + at.y * cosine) * camera.radius)
+}
+
+/// Where a plane position sits on screen; undoes `offset`.
+pub fn FlatCamera.locate(camera: FlatCamera, point: PlanePoint) -> ScreenPoint {
+    let delta = PlanePoint.delta(camera.center, point)
+    let x = delta.0 / camera.radius
+    let y = delta.1 / camera.radius
+    let cosine = camera.angle.cos()
+    let sine = camera.angle.sin()
+    ScreenPoint { x: x * cosine + y * sine, y: y * cosine - x * sine }
+}
+
+pub fn FlatCamera.pan(mut camera: FlatCamera, by: ScreenPoint) {
+    let shift = camera.offset(by)
+    camera.center = camera.center.shifted(shift.0, shift.1)
+}
+
+/// Scales the view by `factor` (below 1 dives in) while the point under `pivot` stays put.
+pub fn FlatCamera.zoom_at(mut camera: FlatCamera, factor: f64, pivot: ScreenPoint, range: RadiusRange) {
+    let radius = (camera.radius * factor).clamp(range.least, range.most)
+    let ratio = radius / camera.radius
+    camera.pan(ScreenPoint { x: pivot.x * (1.0 - ratio), y: pivot.y * (1.0 - ratio) })
+    camera.radius = radius
+}
+
+/// Turns the view by `turn` radians around the point under `pivot`.
+pub fn FlatCamera.turn_at(mut camera: FlatCamera, turn: f64, pivot: ScreenPoint) {
+    let before = camera.offset(pivot)
+    camera.angle += turn
+    let after = camera.offset(pivot)
+    camera.center = camera.center.shifted(before.0 - after.0, before.1 - after.1)
+}
+
+/// Writes the map from this frame's uv to `previous`'s uv, for temporal reprojection.
+pub fn FlatCamera.fill_reprojection(camera: FlatCamera, previous: FlatCamera, aspect: f64, mut uniforms: Uniforms) {
+    let scale = camera.radius / previous.radius
+    let cosine = (camera.angle - previous.angle).cos() * scale
+    let sine = (camera.angle - previous.angle).sin() * scale
+    let delta = PlanePoint.delta(previous.center, camera.center)
+    let previous_cosine = previous.angle.cos()
+    let previous_sine = previous.angle.sin()
+    let height = 2.0 * previous.radius
+    uniforms.reprojection_xx = cosine.to_f32()
+    uniforms.reprojection_xy = (sine / aspect).to_f32()
+    uniforms.reprojection_yx = (-sine * aspect).to_f32()
+    uniforms.reprojection_yy = cosine.to_f32()
+    uniforms.reprojection_shift_x = ((delta.0 * previous_cosine + delta.1 * previous_sine) / height / aspect).to_f32()
+    uniforms.reprojection_shift_y = (-(delta.1 * previous_cosine - delta.0 * previous_sine) / height).to_f32()
+}

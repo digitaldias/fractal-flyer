@@ -1,0 +1,24 @@
+/// Saving what is on screen as a PNG.
+namespace fractal_flyer
+
+/// Writes the current view to ~/Pictures and says where it went.
+pub fn save_picture(mut gpu: Gpu, uniforms: Uniforms, size: PixelSize) -> str needs { Cocoa, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let target = gpu.readable_target(size)
+    defer Cocoa.release(target)
+    let still = uniforms
+    // A file has no extra brightness to spend.
+    still.headroom = 1.0
+    let commands = gpu.encode(still, target, false)
+    gpu.submit(commands)
+    gpu.finish()
+    let home = std.sys.Env.var("HOME") ?? "."
+    let folder = "$home/Pictures/Fractal Flyer"
+    let name = "Fractal ${std.sys.Clock.wall().ns / 1000000}.png"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/$name", encode_png(read_rgb(target, size), size.width, size.height))?
+        "Saved in Pictures ▸ Fractal Flyer"
+    } catch {
+        std.sys.IoError { .. } => "Could not write to Pictures"
+    }
+}

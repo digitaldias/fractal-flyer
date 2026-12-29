@@ -1,0 +1,224 @@
+/// The main loop: read input, fly, draw, and keep the frame rate up.
+namespace fractal_flyer
+
+/// Samples after which a motionless picture is as good as it gets.
+const CONVERGED: u64 = 80
+/// Probing iterations spent per frame while flying.
+const PROBE_BUDGET: u64 = 60000
+/// Event waits while hidden, and while a finished still is on screen.
+const HIDDEN_WAIT: f64 = 0.1
+const RESTING_WAIT: f64 = 0.03
+const MIN_DRAWABLE_SIDE: u64 = 64
+/// The readout fades once the tour has run this long untouched, and the cursor hides sooner.
+const HUD_IDLE_SECONDS: f64 = 5.0
+const CURSOR_IDLE_SECONDS: f64 = 3.0
+/// How long the greeting stays up.
+const WELCOME_SECONDS: f64 = 6.0
+
+/// How a run was started. A positive `seconds` ends it by itself and ignores all input, for measuring
+/// the tour from `first_leg`.
+@derive(Copy)
+pub struct RunOptions {
+    seconds: f64 = 0.0
+    first_leg: u64 = 0
+}
+
+/// Progress of the accumulating picture.
+@derive(Copy)
+priv struct Accumulation {
+    /// Frames since anything on screen moved.
+    still_frames: u64 = 0
+    frame: u64 = 0
+    /// Version of the reference the GPU holds.
+    uploaded: u64 = 0
+    save_requested: bool = false
+}
+
+priv struct App {
+    session: Session
+    gpu: Gpu
+    window: AppWindow
+    hud: Hud
+    input: Input = Input {}
+    picture: Accumulation = Accumulation {}
+    meter: FrameMeter = FrameMeter {}
+    options: RunOptions
+    started_ns: u64
+    last_ns: u64
+}
+
+/// What one frame's simulation produced, for drawing it.
+@derive(Copy)
+priv struct FrameState {
+    previous: Cameras
+    /// The drawable, in pixels.
+    output: PixelSize
+    /// The render targets were replaced or the world changed, so history is useless.
+    fresh: bool
+}
+
+priv fn App.open(options: RunOptions) -> App needs { Cocoa } fails { Failure } {
+    let launch = Cocoa.pool_push()
+    let gpu = Gpu.open()?
+    let window = AppWindow.open(gpu.device)
+    let hud = Hud.open(window.content)
+    let session = Session { view: View.open(.Mandelbrot, 1) }
+    session.start_leg(options.first_leg)
+    hud.say("H for help   ·   steer any time to take over")
+    hud.toast_seconds = WELCOME_SECONDS
+    Cocoa.pool_pop(launch)
+    let now = std.perf.now_ns()
+    App { session: move session, gpu: move gpu, window, hud, options, started_ns: now, last_ns: now }
+}
+
+/// Waits for events; a finished still needs no GPU, so it naps until something happens.
+priv fn App.read_input(mut app: App) needs { Cocoa } {
+    app.input.begin_frame()
+    let resting = app.picture.still_frames > CONVERGED && !app.session.tour.running
+    let hidden = !app.window.is_showing()
+    app.window.pump(mut app.input, if hidden { HIDDEN_WAIT } else if resting { RESTING_WAIT } else { 0.0 })
+}
+
+priv fn App.handle_input(mut app: App) needs { Cocoa } {
+    for k in 0..app.input.pressed.len() {
+        let key = app.input.pressed[k]
+        if key == KEY_P { app.picture.save_requested = true }
+        app.session.press(key, app.input, mut app.hud, app.window)
+    }
+    if app.input.clicked && app.hud.tab_at(app.input.click_x, app.input.click_y) is .Some(world) {
+        app.input.dragging = false
+        app.input.double_click = false
+        app.session.travel_to(world)
+    }
+}
+
+/// Makes the drawable match the window; true when the render targets were replaced.
+priv fn App.fit_drawable(mut app: App, size: Extent) -> (PixelSize, bool) needs { Cocoa } {
+    let backing = Cocoa.backing_scale(app.window.window)
+    let output = PixelSize {
+        width: std.num.max((size.width * backing).to_u64(), MIN_DRAWABLE_SIDE)
+        height: std.num.max((size.height * backing).to_u64(), MIN_DRAWABLE_SIDE)
+    }
+    (output, app.gpu.resize(output))
+}
+
+/// Flies one step and works out what has to be redrawn.
+priv fn App.simulate(mut app: App, dt: f64) -> FrameState needs { Cocoa } {
+    let idle = app.session.panels.idle
+    app.session.panels.idle = if app.input.active || app.input.is_steering() { 0.0 } else { idle + dt }
+    let previous = app.session.view.cameras()
+    let previous_world = app.session.view.world
+    let clearance = app.gpu.clearance()
+    let moved = app.session.step(app.input, clearance, dt)
+
+    let size = Cocoa.bounds(app.window.content).size
+    let fitted = app.fit_drawable(size)
+    let output = fitted.0
+    let fresh = fitted.1 || previous_world != app.session.view.world
+    if fresh {
+        Cocoa.set_drawable_size(app.window.layer, Extent { width: output.width.to_f64(), height: output.height.to_f64() })
+    }
+    app.picture.still_frames = if moved || fresh { 0 } else { app.picture.still_frames + 1 }
+    app.update_hud(size, dt)
+    FrameState { previous, output, fresh }
+}
+
+priv fn App.update_hud(mut app: App, size: Extent, dt: f64) needs { Cocoa } {
+    let idle = app.session.panels.idle
+    let touring_unattended = app.session.tour.running && idle > HUD_IDLE_SECONDS
+    let readout = Readout {
+        fps: app.session.pacer.fps
+        scale: app.session.pacer.scale
+        speed: app.session.pilot.clearance
+        shown: !app.session.panels.hidden && !touring_unattended
+        help: app.session.panels.help
+    }
+    app.hud.update(app.session.view, readout, size, dt)
+    if idle > CURSOR_IDLE_SECONDS { Cocoa.hide_cursor_until_moved(Cocoa.cursor_class(), true) }
+}
+
+/// Keeps the deep-zoom reference current and uploads it when it changes.
+priv fn App.update_reference(mut app: App, output: PixelSize) needs { Cocoa } {
+    if !app.session.view.world.is_flat() { return }
+    let still = app.picture.still_frames
+    let target = ReferenceTarget {
+        world: app.session.view.world
+        camera: app.session.view.flat_camera
+        julia_constant: app.session.view.julia_constant
+        aspect: output.width.to_f64() / output.height.to_f64()
+    }
+    let limit = app.session.view.reference.limit
+    app.session.view.reference.pointer = app.input.cursor
+    app.session.view.reference.hold_limit = still > 0
+    app.session.view.reference.limit_cap = app.session.pacer.iteration_cap.to_u64()
+    app.session.view.reference.update(target, PROBE_BUDGET)
+    if app.session.view.reference.limit != limit && still > 0 && still < CONVERGED { app.picture.still_frames = 1 }
+    if app.session.view.reference.version != app.picture.uploaded {
+        app.session.view.upload(mut app.gpu)
+        app.picture.uploaded = app.session.view.reference.version
+    }
+}
+
+/// Uniforms for the next accumulated sample.
+priv fn App.frame_uniforms(mut app: App, state: FrameState, headroom: f64) -> Uniforms {
+    app.session.view.headroom = headroom
+    app.picture.frame += 1
+    let uniforms = app.session.view.uniforms(state.previous, state.output, app.session.pacer.scale)
+    let sample = app.picture.frame % 64
+    uniforms.jitter(sample + 1)
+    uniforms.has_history = if state.fresh { 0.0 } else { 1.0 }
+    uniforms.max_weight = if app.picture.still_frames > 1 { 64.0 } else { 9.0 }
+    uniforms.frame = sample.to_f32()
+    uniforms
+}
+
+/// Renders and presents a frame; false when there was nothing to draw into.
+priv fn App.draw(mut app: App, state: FrameState, frame_seconds: f64) -> bool needs { Cocoa, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let display = app.window.display()
+    let uniforms = app.frame_uniforms(state, display.headroom)
+    if app.picture.save_requested {
+        app.picture.save_requested = false
+        app.hud.say(save_picture(mut app.gpu, uniforms, state.output))
+    }
+    let .Some(drawable) = Cocoa.next_drawable(app.window.layer) else { return false }
+    let commands = app.gpu.encode(uniforms, Cocoa.drawable_texture(drawable), true)
+    Cocoa.present(commands, drawable)
+    app.gpu.submit(commands)
+    let gpu_ms = app.gpu.gpu_ms
+    app.session.pacer.adapt(gpu_ms, display.refresh_rate, frame_seconds)
+    app.meter.add(FrameSample {
+        milliseconds: frame_seconds * 1000.0, gpu_ms, scale: app.session.pacer.scale, leg: app.session.tour.leg
+    })
+    true
+}
+
+/// One turn of the loop; false ends the run.
+priv fn App.tick(mut app: App) -> bool needs { Cocoa, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.read_input()
+    if app.input.quit { return false }
+    let timed = app.options.seconds > 0.0
+    if timed { app.input = Input {} }
+    let now = std.perf.now_ns()
+    let frame_seconds = (now - app.last_ns).to_f64() / 1.0e9
+    app.last_ns = now
+    if !app.window.is_showing() { return true }
+    let dt = frame_seconds.clamp(0.0005, 0.05)
+    app.handle_input()
+    let state = app.simulate(dt)
+    app.update_reference(state.output)
+    if app.picture.still_frames > CONVERGED + 4 && !app.picture.save_requested { return true }
+    if !app.draw(state, frame_seconds) { return true }
+    !(timed && (now - app.started_ns).to_f64() / 1.0e9 > app.options.seconds)
+}
+
+/// Runs until the window closes.
+pub fn run_app(options: RunOptions) needs { Cocoa, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let app = App.open(options)?
+    while app.window.is_open() {
+        let pool = Cocoa.pool_push()
+        defer Cocoa.pool_pop(pool)
+        if !app.tick() { break }
+    }
+    app.gpu.finish()
+    if options.seconds > 0.0 { std.sys.Stdio.eprintln(app.meter.report()) }
+}

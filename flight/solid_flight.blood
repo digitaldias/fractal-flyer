@@ -1,0 +1,47 @@
+/// Flying inside a solid world.
+namespace fractal_flyer
+
+const FAST_FLIGHT_BOOST: f64 = 2.6
+/// Flying never takes you further from the origin than this.
+const WORLD_RADIUS: f64 = 24.0
+/// Fraction of the distance to the nearest wall a single frame may cover.
+const MAX_APPROACH: f64 = 0.45
+
+/// Speed follows the distance to the nearest wall: grand from afar, delicate up close, and never
+/// through the surface.
+priv fn Pilot.move_solid(mut pilot: Pilot, input: Input, mut camera: SolidCamera, clearance: f64, dt: f64) {
+    let boost = if input.shift { FAST_FLIGHT_BOOST } else { 1.0 }
+    pilot.clearance += (std.f64.clamp(clearance, 0.00002, 2.5) - pilot.clearance) * ease(dt, 9.0)
+    pilot.thrust += input.scroll * 1.6 + input.pinch * 6.0
+    let amount = ease(dt, 3.5)
+    settle(mut pilot.thrust, input.dive_axis() * 0.95 * boost, amount)
+    settle(mut pilot.slide, input.axis(KEY_D, KEY_A) * 0.8 * boost, amount)
+    let distance = pilot.clearance * dt
+    let most = std.f64.max(clearance, 0.0) * MAX_APPROACH
+    let step = Vec3 { x: pilot.slide * distance, y: pilot.lift * distance, z: pilot.thrust * distance }
+    let length = step.len()
+    camera.fly(if length > most { step.scale(most / std.f64.max(length, 1.0e-12)) } else { step })
+    if camera.eye.len() > WORLD_RADIUS { camera.eye = camera.eye.scale(WORLD_RADIUS / camera.eye.len()) }
+}
+
+priv fn Pilot.steer_solid(mut pilot: Pilot, input: Input, mut camera: SolidCamera, dt: f64) {
+    let look = ease(dt, 14.0)
+    let keys_yaw = input.axis(KEY_RIGHT, KEY_LEFT) * 0.9
+    let keys_pitch = input.axis(KEY_UP, KEY_DOWN) * 0.9
+    settle(mut pilot.yaw, keys_yaw - input.drag_x / dt * 0.75, look)
+    settle(mut pilot.pitch, keys_pitch - input.drag_y / dt * 0.75, look)
+    settle(mut pilot.roll, input.axis(KEY_E, KEY_Q) * 0.9 - input.twist / dt, ease(dt, 6.0))
+    camera.turn(pilot.yaw * dt, pilot.pitch * dt, pilot.roll * dt)
+}
+
+pub fn Pilot.fly_solid(mut pilot: Pilot, input: Input, mut camera: SolidCamera, clearance: f64, dt: f64) {
+    pilot.move_solid(input, mut camera, clearance, dt)
+    pilot.steer_solid(input, mut camera, dt)
+}
+
+test "solid flight never crosses the nearest surface in one frame" {
+    let pilot = Pilot { clearance: 2.0, thrust: 5.0 }
+    let camera = SolidCamera.look(Vec3 {}, vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0))
+    pilot.fly_solid(Input {}, mut camera, 0.01, 0.05)
+    assert camera.eye.len() <= 0.0046
+}

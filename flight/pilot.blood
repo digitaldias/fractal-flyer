@@ -1,0 +1,45 @@
+/// Flight physics shared by both kinds of world: input becomes eased velocities, so everything glides
+/// instead of stepping.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct Pilot {
+    /// Flat worlds: e-folds of zoom per second (positive dives), pan in half-heights, turn in radians.
+    zoom_speed: f64 = 0.0
+    pan_x: f64 = 0.0
+    pan_y: f64 = 0.0
+    turn_speed: f64 = 0.0
+    /// How firmly a dive is drawn to the lure, 0..1, and where on screen it heads.
+    lure_pull: f64 = 0.0
+    focus: ScreenPoint = ScreenPoint {}
+    /// Solid worlds: speed along the camera axes, in units of the distance to the nearest surface.
+    slide: f64 = 0.0
+    lift: f64 = 0.0
+    thrust: f64 = 0.0
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0
+    roll: f64 = 0.0
+    clearance: f64 = 1.0
+}
+
+/// Speeds smaller than this stop dead, so a still view really is still.
+const REST_SPEED: f64 = 0.0004
+
+/// Fraction of the way to a target after `dt` seconds at `rate` per second, at any frame rate.
+pub fn ease(dt: f64, rate: f64) -> f64 { 1.0 - (-dt * rate).exp() }
+
+pub fn settle(mut value: f64, target: f64, amount: f64) {
+    value += (target - value) * amount
+    if target == 0.0 && value.abs() < REST_SPEED { value = 0.0 }
+}
+
+pub fn Pilot.halt(mut pilot: Pilot) { pilot = Pilot { clearance: pilot.clearance } }
+
+/// +1 to dive, -1 to climb out: `W`/`S` or the right mouse button.
+pub fn Input.dive_axis(input: Input) -> f64 { input.axis(KEY_W, KEY_S) + (if input.diving { 1.0 } else { 0.0 }) }
+
+test "easing is independent of the frame rate" {
+    let value: f64 = 0.0
+    for _ in 0..10 { value += (1.0 - value) * ease(0.1, 3.0) }
+    assert (value - ease(1.0, 3.0)).abs() < 1.0e-12
+}

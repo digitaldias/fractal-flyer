@@ -1,0 +1,202 @@
+/// Metal for the ray-marched worlds: distance fields, marching and lighting.
+namespace fractal_flyer
+
+const SHADER_SOLID: str = r#"
+constant float3 SUN = float3(0.5513, 0.4210, 0.7203);
+
+struct Hit { float d; float4 trap; };
+
+static Hit bulb(float3 p, float power, int steps) {
+    float3 z = p;
+    float derivative = 1.0, r = length(z);
+    float4 trap = float4(abs(z), r * r);
+    for (int i = 0; i < steps; i++) {
+        if (r > 2.0) break;
+        float theta = acos(clamp(z.z / max(r, 1e-9), -1.0, 1.0)) * power;
+        float phi = atan2(z.y, z.x) * power;
+        float power_r = pow(r, power - 1.0);
+        derivative = power_r * power * derivative + 1.0;
+        power_r *= r;
+        z = power_r * float3(sin(theta) * cos(phi), sin(phi) * sin(theta), cos(theta)) + p;
+        r = length(z);
+        trap = min(trap, float4(abs(z), r * r));
+    }
+    return { 0.5 * log(max(r, 1e-9)) * r / derivative, trap };
+}
+
+static Hit box(float3 p, float scale, int steps) {
+    float3 z = p;
+    float derivative = 1.0;
+    float4 trap = float4(1e9);
+    for (int i = 0; i < steps; i++) {
+        z = clamp(z, -1.0, 1.0) * 2.0 - z;
+        float radius_squared = dot(z, z);
+        trap = min(trap, float4(abs(z), radius_squared));
+        float k = clamp(1.0 / radius_squared, 1.0, 4.0);
+        z *= k;
+        derivative *= k;
+        z = scale * z + p;
+        derivative = derivative * abs(scale) + 1.0;
+    }
+    return { (length(z) - 2.0) / derivative, trap };
+}
+
+static Hit cathedral(float3 p, float s, int steps) {
+    float scale = 1.0;
+    float4 trap = float4(1e9);
+    for (int i = 0; i < steps; i++) {
+        p = -1.0 + 2.0 * fract(0.5 * p + 0.5);
+        float radius_squared = dot(p, p);
+        trap = min(trap, float4(abs(p), radius_squared));
+        float k = s / max(radius_squared, 1e-9);
+        p *= k;
+        scale *= k;
+    }
+    return { 0.25 * abs(p.y) / scale, trap };
+}
+
+static Hit field(constant Uniforms &uniforms, float3 p, bool fine) {
+    if (uniforms.world < 3.5) return bulb(p, 8.0 + uniforms.morph, fine ? 10 : 6);
+    if (uniforms.world < 4.5) return box(p, -1.87 + 0.16 * uniforms.morph, fine ? 14 : 10);
+    return cathedral(p, 1.25 + 0.12 * uniforms.morph, fine ? 10 : 8);
+}
+
+static float bounds_hit(float3 origin, float3 direction, float radius) {
+    float along = dot(origin, direction), outside = dot(origin, origin) - radius * radius;
+    float discriminant = along * along - outside;
+    if (discriminant < 0.0) return -1.0;
+    float half_chord = sqrt(discriminant);
+    return -along + half_chord < 0.0 ? -1.0 : max(0.0, -along - half_chord);
+}
+
+static float3 sky(constant Uniforms &uniforms, float3 direction) {
+    float3 lo = palette(uniforms, 0.10 + uniforms.phase), hi = palette(uniforms, 0.24 + uniforms.phase);
+    float height = saturate(0.5 + 0.55 * direction.z);
+    float sun = max(0.0, dot(direction, SUN));
+    float3 color = mix(lo * 0.10, hi * 0.22, height * height);
+    return color + palette(uniforms, 0.62 + uniforms.phase) * (0.10 * pow(sun, 6.0) + 0.35 * pow(sun, 64.0));
+}
+
+// Surface colours stay on the bright side of the palette loop.
+static float3 pigment(constant Uniforms &uniforms, float t) {
+    float3 color = palette(uniforms, 0.17 + 0.56 * (0.5 - 0.5 * cos(6.2831853 * t)) + uniforms.phase);
+    float grey = dot(color, float3(0.2126, 0.7152, 0.0722));
+    return max(mix(float3(grey), color, 1.25), 0.02);
+}
+
+static float soft_shadow(constant Uniforms &uniforms, float3 p, float3 light, float start, float reach) {
+    float t = start, lit = 1.0;
+    for (int i = 0; i < 28; i++) {
+        float clear = field(uniforms, p + light * t, false).d;
+        lit = min(lit, 12.0 * clear / t);
+        t += clamp(clear, start * 0.5, reach * 0.12);
+        if (lit < 0.01 || t > reach) break;
+    }
+    lit = saturate(lit);
+    return lit * lit * (3.0 - 2.0 * lit);
+}
+
+// Where a ray met the surface, or how close it came.
+struct March {
+    float t;
+    float closest;
+    float4 trap;
+    bool found;
+};
+
+static March march(constant Uniforms &uniforms, float3 eye, float3 dir, float start, float far, float cone) {
+    bool endless = uniforms.world > 4.5;
+    March ray = { start, 1e9, float4(1.0), false };
+    for (int i = 0; i < 190; i++) {
+        Hit hit = field(uniforms, eye + dir * ray.t, true);
+        float near_enough = max(cone * ray.t, 2e-7);
+        ray.closest = min(ray.closest, hit.d / max(ray.t, 1e-6));
+        if (hit.d < near_enough) { ray.found = true; ray.trap = hit.trap; break; }
+        ray.t += hit.d * (endless ? 0.9 : 0.85);
+        if (ray.t > far) break;
+    }
+    return ray;
+}
+
+static float3 surface_normal(constant Uniforms &uniforms, float3 p, float3 dir, float epsilon) {
+    float2 k = float2(1.0, -1.0);
+    float3 n = normalize(k.xyy * field(uniforms, p + k.xyy * epsilon, true).d + k.yyx * field(uniforms, p + k.yyx * epsilon, true).d +
+                         k.yxy * field(uniforms, p + k.yxy * epsilon, true).d + k.xxx * field(uniforms, p + k.xxx * epsilon, true).d + 1e-12);
+    if (dot(n, dir) > 0.0) n = normalize(n - 1.05 * dot(n, dir) * dir);
+    return n;
+}
+
+// Ambient occlusion at the scale you are flying at, so it works at any distance.
+static float ambient_occlusion(constant Uniforms &uniforms, float3 p, float3 n, float span) {
+    float occluded = 0.0, weight = 1.0;
+    for (int i = 1; i <= 5; i++) {
+        float height = span * float(i) / 5.0;
+        occluded += weight * max(0.0, height - field(uniforms, p + n * height, false).d) / span;
+        weight *= 0.8;
+    }
+    float open = saturate(1.0 - 0.62 * occluded);
+    return open * open;
+}
+
+static float3 shade(constant Uniforms &uniforms, float3 p, float3 dir, March ray, float cone) {
+    bool endless = uniforms.world > 4.5;
+    float t = ray.t;
+    float4 trap = ray.trap;
+    float epsilon = max(cone * t * 1.2, 4e-7);
+    float3 n = surface_normal(uniforms, p, dir, epsilon);
+    float span = clamp(t * 0.09, 1e-5, 0.12);
+    float ao = ambient_occlusion(uniforms, p, n, span);
+
+    float3 sun = SUN;
+    float lit = max(0.0, dot(n, sun));
+    if (lit > 0.0) lit *= (endless ? 0.25 : 0.0) + (endless ? 0.75 : 1.0) * soft_shadow(uniforms, p + n * epsilon * 2.0, sun, max(span * 0.05, epsilon * 2.0), endless ? 1.5 : 1.6);
+    float3 half_way = normalize(sun - dir);
+    float specular = pow(max(0.0, dot(n, half_way)), 48.0) * lit;
+    float fresnel = pow(1.0 + min(0.0, dot(n, dir)), 4.0);
+    float facing = max(0.0, dot(n, -dir));
+
+    float mixer = uniforms.world < 3.5 ? 0.55 * sqrt(trap.w) + 0.25 * trap.x
+                : endless ? 0.42 * trap.w + 0.30 * trap.x
+                          : 0.13 * trap.w + 0.30 * trap.y;
+    float3 albedo = mix(pigment(uniforms, mixer), pigment(uniforms, 0.5 + 0.7 * trap.z), 0.45 * saturate(1.0 - 1.6 * trap.y));
+
+    float3 warm = float3(1.0, 0.86, 0.68) * 4.6;
+    float3 cool = mix(float3(0.40, 0.55, 0.95), palette(uniforms, 0.3 + uniforms.phase), 0.35) * 1.15;
+    float reach = endless ? 1.1 : 4.0;
+    float torch = uniforms.torch * (endless ? 5.0 : 1.6) / (1.0 + 3.0 * (t / reach) * (t / reach));
+    float bounce = 0.35 + 0.35 * n.z + 0.25 * max(0.0, dot(n, float3(-SUN.x, -SUN.y, 0.0)));
+    float3 color = albedo * (warm * lit + cool * bounce * ao + float3(1.0, 0.92, 0.82) * facing * torch * ao);
+    color += warm * specular * 0.30 + cool * fresnel * ao * 0.55;
+    // Crevices glow from within.
+    color += pigment(uniforms, 0.35) * pow(saturate(1.0 - 1.15 * trap.w), 5.0) * 0.9 * ao;
+    return color;
+}
+
+// Returns linear colour and the hit distance (negative for sky).
+static float4 solid_world(constant Uniforms &uniforms, float2 uv) {
+    float3 eye = triple(uniforms.camera, 0), right = triple(uniforms.camera, 3), up = triple(uniforms.camera, 6),
+           ahead = triple(uniforms.camera, 9);
+    float3 dir = normalize(uv.x * right + uv.y * up + uniforms.focal * ahead);
+    bool endless = uniforms.world > 4.5;
+    float radius = uniforms.world < 3.5 ? 1.6 : 5.0;
+    float cone = 0.75 / (uniforms.scene_height * uniforms.focal);
+
+    float start = endless ? 0.0 : bounds_hit(eye, dir, radius);
+    float far = endless ? 14.0 : start + 2.0 * radius + length(eye);
+    float3 back = sky(uniforms, dir);
+    if (start < 0.0) return float4(back, -1.0);
+
+    March ray = march(uniforms, eye, dir, start, far, cone);
+    float3 tint = palette(uniforms, 0.42 + uniforms.phase);
+    // A halo where rays graze the surface; the endless world is all surface, so none there.
+    float glow = endless ? 0.0 : 0.30 * exp(-ray.closest * 90.0) + 0.09 * exp(-ray.closest * 26.0);
+    if (!ray.found) return float4(back + tint * glow * 0.8, -1.0);
+
+    float3 color = shade(uniforms, eye + dir * ray.t, dir, ray, cone);
+    color += tint * (endless ? 0.0 : 0.05);
+
+    float haze = 1.0 - exp(-(endless ? 0.060 : 0.0022) * ray.t * ray.t);
+    color = mix(color, back, haze);
+    return float4(color, ray.t);
+}
+"#

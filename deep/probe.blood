@@ -1,0 +1,115 @@
+/// Escape test for one point near the reference: the same recurrence as `iterate_perturbed` in the shader,
+/// in `f64`.
+namespace fractal_flyer
+
+/// The orbits and skip table that pixels of the current view lean on.
+pub struct OrbitSet {
+    /// Follows the view's centre.
+    primary: Orbit = Orbit {}
+    /// Starts at the critical point; only Julia sets need their own.
+    critical: Orbit = Orbit {}
+    skips: SkipTable = SkipTable {}
+}
+
+/// How far a point starts from the reference, in z and in c.
+@derive(Copy)
+pub struct Perturbation {
+    z_x: f64 = 0.0
+    z_y: f64 = 0.0
+    c_x: f64 = 0.0
+    c_y: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct ProbeResult {
+    /// Iterations before escape, or the limit.
+    count: u64
+    escaped: bool
+    /// Loop turns actually spent; below `count` when the skip table helped.
+    work: u64
+}
+
+/// Where a probe has got to.
+@derive(Copy)
+priv struct Walk {
+    delta_x: f64
+    delta_y: f64
+    /// Position in the orbit being followed.
+    index: u64 = 0
+    steps: u64 = 0
+    on_primary: bool = true
+}
+
+priv fn OrbitSet.value(orbits: OrbitSet, on_primary: bool, index: u64) -> (f64, f64) {
+    if on_primary {
+        (orbits.primary.re[index], orbits.primary.im[index])
+    } else {
+        (orbits.critical.re[index], orbits.critical.im[index])
+    }
+}
+
+/// `|c + d| - |c|` without cancellation, for the Burning Ship fold.
+pub fn diff_abs(c: f64, d: f64) -> f64 {
+    let sum = c + d
+    if c >= 0.0 {
+        if sum >= 0.0 { d } else { -(2.0 * c + d) }
+    } else {
+        if sum > 0.0 { 2.0 * c + d } else { -d }
+    }
+}
+
+/// Jumps several iterations at once with a bilinear table entry.
+priv fn Walk.skip(mut walk: Walk, entry: Skip, jump: u64, start: Perturbation) {
+    let next_x = entry.ax * walk.delta_x - entry.ay * walk.delta_y + entry.bx * start.c_x - entry.by * start.c_y
+    walk.delta_y = entry.ax * walk.delta_y + entry.ay * walk.delta_x + entry.bx * start.c_y + entry.by * start.c_x
+    walk.delta_x = next_x
+    walk.index += jump
+    walk.steps += jump
+}
+
+/// One ordinary perturbation iteration.
+priv fn Walk.iterate(mut walk: Walk, orbits: OrbitSet, folds: bool, start: Perturbation) {
+    let z = orbits.value(walk.on_primary, walk.index)
+    let dx = walk.delta_x
+    let dy = walk.delta_y
+    let next_x = (2.0 * z.0 + dx) * dx - (2.0 * z.1 + dy) * dy + start.c_x
+    let cross = z.0 * dy + dx * z.1 + dx * dy
+    walk.delta_y = 2.0 * (if folds { -diff_abs(z.0 * z.1, cross) } else { cross }) + start.c_y
+    walk.delta_x = next_x
+    walk.index += 1
+    walk.steps += 1
+}
+
+pub fn probe(world: World, orbits: OrbitSet, start: Perturbation, limit: u64) -> ProbeResult {
+    let folds = world is .Ship
+    let walk = Walk { delta_x: start.z_x, delta_y: start.z_y }
+    let work: u64 = 0
+    while walk.steps < limit {
+        work += 1
+        let jump = if walk.on_primary {
+            orbits.skips.longest_jump(walk.index, std.f64.max(walk.delta_x.abs(), walk.delta_y.abs()), limit - walk.steps)
+        } else {
+            0
+        }
+        if jump > 0 {
+            let entry = orbits.skips.entry(walk.index, jump)
+            walk.skip(entry, jump, start)
+        } else {
+            walk.iterate(orbits, folds, start)
+        }
+        let z = orbits.value(walk.on_primary, walk.index)
+        let x = walk.delta_x + z.0
+        let y = walk.delta_y + z.1
+        let size = x * x + y * y
+        if size > BAILOUT { return ProbeResult { count: walk.steps, escaped: true, work } }
+        let last = (if walk.on_primary { orbits.primary.len() } else { orbits.critical.len() }) - 1
+        if size < walk.delta_x * walk.delta_x + walk.delta_y * walk.delta_y || walk.index >= last {
+            walk.delta_x = x
+            walk.delta_y = y
+            walk.index = 0
+            // Off Julia the primary orbit already starts at the critical point, so skips stay usable.
+            walk.on_primary = !(world is .Julia)
+        }
+    }
+    ProbeResult { count: limit, escaped: false, work }
+}

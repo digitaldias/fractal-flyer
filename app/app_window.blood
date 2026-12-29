@@ -1,0 +1,147 @@
+/// The window, its Metal layer and the menu bar.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct AppWindow {
+    app: Obj
+    window: Obj
+    content: Obj
+    layer: Obj
+    run_loop_mode: Obj
+}
+
+/// What the current screen can do.
+@derive(Copy)
+pub struct Display {
+    /// Brightest value it can show.
+    headroom: f64
+    refresh_rate: f64
+}
+
+const STYLE_FULL_SIZE_CONTENT: u64 = 0x8000
+/// Titled, closable, miniaturizable, resizable.
+const STYLE_STANDARD: u64 = 15
+const STYLE_FULL_SCREEN: u64 = 0x4000
+const BACKING_BUFFERED: u64 = 2
+const TITLE_HIDDEN: i64 = 1
+const COLLECTION_FULL_SCREEN_PRIMARY: u64 = 128
+const ACTIVATION_REGULAR: i64 = 0
+const OCCLUSION_VISIBLE: u64 = 2
+/// Width and height follow the superview.
+const RESIZE_BOTH: u64 = 18
+const MAX_HEADROOM: f64 = 2.2
+
+priv fn menu_item(title: str, action: std.ffi.CStr, key: str) -> Obj needs { Cocoa } {
+    Cocoa.init_item(Cocoa.alloc(Cocoa.menu_item_class()), ns_string(title), .Some(Cocoa.selector(action)), ns_string(key))
+}
+
+priv fn add_menu(app: Obj) needs { Cocoa } {
+    let bar = Cocoa.init(Cocoa.alloc(Cocoa.menu_class()))
+    let slot = Cocoa.init(Cocoa.alloc(Cocoa.menu_item_class()))
+    let menu = Cocoa.init(Cocoa.alloc(Cocoa.menu_class()))
+    Cocoa.add_item(menu, menu_item("Hide Fractal Flyer", c"hide:", "h"))
+    Cocoa.add_item(menu, menu_item("Quit Fractal Flyer", c"terminate:", "q"))
+    Cocoa.set_submenu(slot, menu)
+    Cocoa.add_item(bar, slot)
+    Cocoa.set_main_menu(app, bar)
+}
+
+/// Most of the main screen, up to a comfortable maximum.
+priv fn initial_size() -> Extent needs { Cocoa } {
+    if Cocoa.main_screen(Cocoa.screen_class()) is .Some(screen) {
+        let frame = Cocoa.visible_frame(screen)
+        return Extent {
+            width: std.f64.min(1600.0, frame.size.width * 0.88)
+            height: std.f64.min(1000.0, frame.size.height * 0.88)
+        }
+    }
+    Extent { width: 1440.0, height: 900.0 }
+}
+
+priv fn make_window(size: Extent) -> Obj needs { Cocoa } {
+    let frame = rect(0.0, 0.0, size.width, size.height)
+    let style = STYLE_STANDARD | STYLE_FULL_SIZE_CONTENT
+    let window = Cocoa.init_window(Cocoa.alloc(Cocoa.window_class()), frame, style, BACKING_BUFFERED, false)
+    Cocoa.set_released_when_closed(window, false)
+    Cocoa.set_title(window, ns_string("Fractal Flyer"))
+    Cocoa.set_clear_titlebar(window, true)
+    Cocoa.set_title_visibility(window, TITLE_HIDDEN)
+    Cocoa.set_collection_behavior(window, COLLECTION_FULL_SCREEN_PRIMARY)
+    Cocoa.accept_mouse_moved(window, true)
+    Cocoa.set_min_size(window, Extent { width: 760.0, height: 520.0 })
+    Cocoa.set_appearance(window, Cocoa.appearance_named(Cocoa.appearance_class(), ns_string("NSAppearanceNameDarkAqua")))
+    window
+}
+
+priv fn make_metal_layer(device: Obj) -> Obj needs { Cocoa } {
+    let layer = Cocoa.retain(Cocoa.init(Cocoa.alloc(Cocoa.metal_layer_class())))
+    Cocoa.set_device(layer, device)
+    Cocoa.set_pixel_format(layer, FORMAT_RGBA16F)
+    Cocoa.set_framebuffer_only(layer, false)
+    // Linear light beyond 1.0 reaches the display as real extra brightness on XDR screens.
+    Cocoa.set_wants_edr(layer, true)
+    if Cocoa.color_space(ns_string("kCGColorSpaceExtendedLinearSRGB")) is .Some(space) { Cocoa.set_colorspace(layer, space) }
+    layer
+}
+
+priv fn attach_layer(content: Obj, layer: Obj) needs { Cocoa } {
+    let view = Cocoa.init_frame(Cocoa.alloc(Cocoa.view_class()), Cocoa.bounds(content))
+    Cocoa.set_layer(view, layer)
+    Cocoa.set_wants_layer(view, true)
+    Cocoa.set_autoresizing(view, RESIZE_BOTH)
+    Cocoa.add_subview(content, view)
+}
+
+pub fn AppWindow.open(device: Obj) -> AppWindow needs { Cocoa } {
+    let app = Cocoa.shared_app(Cocoa.app_class())
+    let _ = Cocoa.set_policy(app, ACTIVATION_REGULAR)
+    add_menu(app)
+    let window = make_window(initial_size())
+    let layer = make_metal_layer(device)
+    let content = Cocoa.content_view(window)
+    attach_layer(content, layer)
+    Cocoa.center(window)
+    Cocoa.order_front(window, .None)
+    Cocoa.finish_launching(app)
+    Cocoa.activate(app, true)
+    AppWindow { app, window, content, layer, run_loop_mode: Cocoa.retain(ns_string("kCFRunLoopDefaultMode")) }
+}
+
+pub fn AppWindow.is_showing(window: AppWindow) -> bool needs { Cocoa } {
+    Cocoa.occlusion(window.window) & OCCLUSION_VISIBLE != 0
+}
+
+pub fn AppWindow.is_open(window: AppWindow) -> bool needs { Cocoa } {
+    Cocoa.is_visible(window.window) || Cocoa.is_miniaturized(window.window)
+}
+
+pub fn AppWindow.display(window: AppWindow) -> Display needs { Cocoa } {
+    match Cocoa.screen(window.window) {
+        .Some(screen) => Display {
+            headroom: Cocoa.edr_headroom(screen).clamp(1.0, MAX_HEADROOM)
+            refresh_rate: std.f64.max(Cocoa.max_fps(screen).to_f64(), 30.0)
+        }
+        .None => Display { headroom: 1.0, refresh_rate: 60.0 }
+    }
+}
+
+/// Where the mouse is, clamped to the window.
+priv fn AppWindow.cursor(window: AppWindow, size: Extent) -> ScreenPoint needs { Cocoa } {
+    let at = Cocoa.mouse_location(window.window)
+    ScreenPoint {
+        x: (at.x / std.f64.max(size.width, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0) * size.width / std.f64.max(size.height, 1.0)
+        y: (at.y / std.f64.max(size.height, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0)
+    }
+}
+
+/// Feeds pending events to `input`, waiting up to `wait` seconds for the first.
+pub fn AppWindow.pump(window: AppWindow, mut input: Input, wait: f64) needs { Cocoa } {
+    let size = Cocoa.bounds(window.content).size
+    let until = if wait > 0.0 { Cocoa.date_in(Cocoa.date_class(), wait) } else { Cocoa.distant_past(Cocoa.date_class()) }
+    while Cocoa.next_event(window.app, std.u64.MAX, .Some(until), window.run_loop_mode, true) is .Some(event) {
+        if input.take(event, size) { Cocoa.send_event(window.app, event) }
+        until = Cocoa.distant_past(Cocoa.date_class())
+    }
+    if !Cocoa.is_active(window.app) { input.release_all() }
+    input.cursor = window.cursor(size)
+}

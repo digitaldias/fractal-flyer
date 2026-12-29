@@ -1,0 +1,44 @@
+/// The free-flight camera inside a solid world.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct SolidCamera {
+    eye: Vec3
+    right: Vec3
+    up: Vec3
+    ahead: Vec3
+}
+
+pub fn SolidCamera.look(eye: Vec3, target: Vec3, sky: Vec3) -> SolidCamera {
+    let ahead = target.sub(eye).unit()
+    let right = ahead.cross(sky).unit()
+    SolidCamera { eye, right, up: right.cross(ahead), ahead }
+}
+
+/// Turns the camera in its own frame: yaw to the right, pitch up, roll clockwise.
+pub fn SolidCamera.turn(mut camera: SolidCamera, yaw: f64, pitch: f64, roll: f64) {
+    let yawed_ahead = camera.ahead.scale(yaw.cos()).add(camera.right.scale(yaw.sin()))
+    let yawed_right = camera.right.scale(yaw.cos()).sub(camera.ahead.scale(yaw.sin()))
+    let pitched_ahead = yawed_ahead.scale(pitch.cos()).add(camera.up.scale(pitch.sin()))
+    let pitched_up = camera.up.scale(pitch.cos()).sub(yawed_ahead.scale(pitch.sin()))
+    let rolled_right = yawed_right.scale(roll.cos()).sub(pitched_up.scale(roll.sin()))
+    // Rebuild from two axes so rounding never skews the frame.
+    camera.ahead = pitched_ahead.unit()
+    camera.right = rolled_right.sub(camera.ahead.scale(rolled_right.dot(camera.ahead))).unit()
+    camera.up = camera.right.cross(camera.ahead)
+}
+
+/// Moves along the camera's own axes.
+pub fn SolidCamera.fly(mut camera: SolidCamera, step: Vec3) {
+    camera.eye = camera.eye.add(camera.right.scale(step.x)).add(camera.up.scale(step.y)).add(camera.ahead.scale(step.z))
+}
+
+/// Eye, right, up and ahead as the shader reads them.
+pub fn SolidCamera.pack(camera: SolidCamera) -> [f32; 12] {
+    [
+        camera.eye.x.to_f32(), camera.eye.y.to_f32(), camera.eye.z.to_f32(),
+        camera.right.x.to_f32(), camera.right.y.to_f32(), camera.right.z.to_f32(),
+        camera.up.x.to_f32(), camera.up.y.to_f32(), camera.up.z.to_f32(),
+        camera.ahead.x.to_f32(), camera.ahead.y.to_f32(), camera.ahead.z.to_f32(),
+    ]
+}

@@ -1,0 +1,124 @@
+/// Films the tour: every frame is rendered in full, however long it takes, so nothing ever drops.
+namespace fractal_flyer
+
+/// Pictures blended into each frame; the camera moves between them, which softens fast motion.
+const FILM_SAMPLES: u64 = 4
+/// Frames rendered before the first that counts, so the reference and history can settle.
+const RUN_UP_FRAMES: u64 = 12
+const HALF_FLOAT_VALUES: u64 = 65536
+
+@derive(Copy)
+pub struct FilmTake {
+    leg: u64
+    /// Seconds into the leg where the take starts and ends.
+    from: f64
+    to: f64
+    frames: u64
+    size: PixelSize
+}
+
+priv struct Film {
+    take: FilmTake
+    gpu: Gpu
+    view: View
+    target: Obj
+    /// Every half float as an sRGB byte.
+    bytes_by_half: Vec<u8>
+    halves: Vec<u16>
+    bgra: Vec<u8>
+    uploaded: u64 = 0
+}
+
+priv fn byte_table() -> Vec<u8> {
+    let table = Vec.with_capacity<u8>(HALF_FLOAT_VALUES)
+    for bits in 0..HALF_FLOAT_VALUES { table.push(srgb_byte(std.f16.from_bits(bits.to_u16()).to_f32())) }
+    table
+}
+
+priv fn Film.open(take: FilmTake) -> Film needs { Cocoa } fails { Failure } {
+    let gpu = Gpu.open()?
+    let current = leg(take.leg)
+    let view = View.open(current.world, current.palette)
+    enter_leg(current, mut view)
+    let _ = gpu.resize(take.size)
+    let target = gpu.readable_target(take.size)
+    let pixels = take.size.width * take.size.height
+    Film {
+        take
+        gpu: move gpu
+        view: move view
+        target
+        bytes_by_half: byte_table()
+        halves: Vec.filled<u16>(pixels * 4, 0)
+        bgra: Vec.filled<u8>(pixels * 4, 255)
+    }
+}
+
+/// Moves the camera to sample `index` and returns the cameras of the sample before.
+priv fn Film.fly_to(mut film: Film, index: u64) -> Cameras {
+    let previous = film.view.cameras()
+    let run_up_samples = RUN_UP_FRAMES * FILM_SAMPLES
+    let step = std.f64.max(index.to_f64() - run_up_samples.to_f64(), 0.0) / (film.take.frames * FILM_SAMPLES).to_f64()
+    let current = leg(film.take.leg)
+    fly_leg(current, mut film.view, film.take.from + (film.take.to - film.take.from) * step)
+    film.view.fade = 1.0
+    if index == 0 { return film.view.cameras() }
+    previous
+}
+
+priv fn Film.update_reference(mut film: Film) needs { Cocoa } {
+    if !film.view.world.is_flat() { return }
+    let target = ReferenceTarget {
+        world: film.view.world
+        camera: film.view.flat_camera
+        julia_constant: film.view.julia_constant
+        aspect: film.take.size.width.to_f64() / film.take.size.height.to_f64()
+    }
+    film.view.reference.update(target, STILL_PROBE_BUDGET)
+    if film.view.reference.version != film.uploaded {
+        film.view.upload(mut film.gpu)
+        film.uploaded = film.view.reference.version
+    }
+}
+
+priv fn Film.render_sample(mut film: Film, index: u64) needs { Cocoa } {
+    let previous = film.fly_to(index)
+    film.update_reference()
+    let uniforms = film.view.uniforms(previous, film.take.size, 1.0)
+    uniforms.jitter(index % 64 + 1)
+    uniforms.has_history = if index > 0 { 1.0 } else { 0.0 }
+    uniforms.max_weight = 12.0
+    uniforms.frame = (index % 64).to_f32()
+    let commands = film.gpu.encode(uniforms, film.target, true)
+    film.gpu.submit(commands)
+}
+
+/// Writes the finished frame to stdout, and its magnification and story to stderr.
+priv fn Film.write_frame(mut film: Film) needs { Cocoa, std.sys.Stdio } fails { std.sys.IoError } {
+    film.gpu.finish()
+    read_halves(film.target, film.take.size, mut film.halves)
+    for p in 0..film.take.size.width * film.take.size.height {
+        film.bgra[p * 4] = film.bytes_by_half[film.halves[p * 4 + 2].to_u64()]
+        film.bgra[p * 4 + 1] = film.bytes_by_half[film.halves[p * 4 + 1].to_u64()]
+        film.bgra[p * 4 + 2] = film.bytes_by_half[film.halves[p * 4].to_u64()]
+    }
+    std.sys.Stdio.write_out(film.bgra)?
+    if film.view.world.is_flat() {
+        let zoom = home_flat(film.view.world).radius / film.view.flat_camera.radius
+        std.sys.Stdio.eprintln("${magnification_text(zoom)}\t${size_story(zoom)}")
+    } else {
+        std.sys.Stdio.eprintln("\t")
+    }
+}
+
+/// Writes the take as raw BGRA frames to stdout.
+pub fn film_take(take: FilmTake) needs { Cocoa, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let film = Film.open(take)?
+    defer Cocoa.release(film.target)
+    for i in 0..(take.frames + RUN_UP_FRAMES) * FILM_SAMPLES {
+        let pool = Cocoa.pool_push()
+        film.render_sample(i)
+        if i >= RUN_UP_FRAMES * FILM_SAMPLES && i % FILM_SAMPLES == FILM_SAMPLES - 1 { film.write_frame()? }
+        Cocoa.pool_pop(pool)
+    }
+}

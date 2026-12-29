@@ -1,0 +1,199 @@
+/// The Metal entry points.
+namespace fractal_flyer
+
+const SHADER_KERNELS: str = r#"
+kernel void scene(constant Uniforms &uniforms [[buffer(0)]],
+                  device const float2 *primary_orbit [[buffer(1)]],
+                  device const float2 *critical_orbit [[buffer(2)]],
+                  device const Skip *skips [[buffer(3)]],
+                  texture2d<float, access::write> target [[texture(0)]],
+                  uint2 id [[thread_position_in_grid]]) {
+    // Centred, y up, in units of scene pixels.
+    float2 offset_px = float2(id) + 0.5 + float2(uniforms.jitter_x, uniforms.jitter_y) - 0.5 * float2(uniforms.scene_width, uniforms.scene_height);
+    offset_px.y = -offset_px.y;
+    float4 color = uniforms.world < 2.5 ? flat_world(uniforms, offset_px, primary_orbit, critical_orbit, skips)
+                                 : solid_world(uniforms, offset_px * 2.0 / uniforms.scene_height);
+    if (!all(isfinite(color))) color = float4(0.0, 0.0, 0.0, -1.0);
+    target.write(float4(min(color.rgb, 24.0), color.a), id);
+}
+
+// Distance from the camera to the nearest surface; the CPU scales flight speed with it.
+kernel void sonar(constant Uniforms &uniforms [[buffer(0)]], texture2d<float, access::write> result [[texture(0)]],
+                  uint2 id [[thread_position_in_grid]]) {
+    result.write(float4(uniforms.world < 2.5 ? 1.0 : field(uniforms, triple(uniforms.camera, 0), true).d), id);
+}
+
+static float3 to_ycc(float3 color) {
+    color = color / (1.0 + max(color.r, max(color.g, color.b)));
+    return float3(dot(color, float3(0.25, 0.5, 0.25)), dot(color, float3(0.5, 0.0, -0.5)), dot(color, float3(-0.25, 0.5, -0.25)));
+}
+
+static float3 from_ycc(float3 ycc) {
+    float3 color = float3(ycc.x + ycc.y - ycc.z, ycc.x + ycc.z, ycc.x - ycc.y - ycc.z);
+    color = max(color, 0.0);
+    return color / max(1.0 - max(color.r, max(color.g, color.b)), 1e-3);
+}
+
+// Catmull-Rom in five taps: keeps history crisp through hundreds of reprojections.
+static float4 sharp_sample(texture2d<float> tex, float2 uv, float2 size) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 p = uv * size, c = floor(p - 0.5) + 0.5, f = p - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (c - 1.0) / size, t3 = (c + 2.0) / size, t12 = (c + w2 / w12) / size;
+    float4 sum = tex.sample(s, float2(t12.x, t0.y)) * w12.x * w0.y + tex.sample(s, float2(t0.x, t12.y)) * w0.x * w12.y +
+                 tex.sample(s, t12) * w12.x * w12.y + tex.sample(s, float2(t3.x, t12.y)) * w3.x * w12.y +
+                 tex.sample(s, float2(t12.x, t3.y)) * w12.x * w3.y;
+    float total = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(sum / total, 0.0);
+}
+
+// The new scene samples around one output pixel.
+struct Neighbourhood {
+    // Filtered colour and how much it can be trusted.
+    float3 color;
+    float trust;
+    // Mean and mean square of the samples, to bound what history may claim.
+    float3 mean, square;
+    float count;
+    // Nearest hit distance, negative for sky.
+    float depth;
+};
+
+static Neighbourhood gather(constant Uniforms &uniforms, texture2d<float> scene, float2 uv) {
+    float2 scene_size = float2(uniforms.scene_width, uniforms.scene_height);
+    // Scene sample whose jittered centre is nearest this output pixel.
+    float2 at = uv * scene_size - float2(uniforms.jitter_x, uniforms.jitter_y);
+    int2 nearest = clamp(int2(floor(at)), int2(0), int2(scene_size) - 1);
+
+    Neighbourhood around;
+    around.mean = 0.0;
+    around.square = 0.0;
+    around.depth = -1.0;
+    around.count = 0.0;
+    float3 sum = 0.0;
+    float weight = 0.0;
+    float ratio = uniforms.output_width / uniforms.scene_width;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        int2 q = clamp(nearest + int2(x, y), int2(0), int2(scene_size) - 1);
+        float4 c = scene.read(uint2(q));
+        float3 v = to_ycc(c.rgb);
+        float2 gap = (float2(q) + 0.5 - at) * mix(1.0, ratio, 0.75);
+        float w = exp(-2.3 * dot(gap, gap));
+        sum += v * w;
+        weight += w;
+        around.mean += v;
+        around.square += v * v;
+        around.count += 1.0;
+        if (c.a > 0.0 && (around.depth < 0.0 || c.a < around.depth)) around.depth = c.a;
+    }
+    around.color = sum / max(weight, 1e-5);
+    around.trust = clamp(weight, 0.02, 1.0);
+    return around;
+}
+
+// Where this pixel was in the previous frame; clears `seen` when it was nowhere.
+static float2 reproject(constant Uniforms &uniforms, float2 uv, float depth, thread bool &seen) {
+    float2 was;
+    if (uniforms.world < 2.5) {
+        float2 c = uv - 0.5;
+        was = float2(uniforms.reprojection_xx * c.x + uniforms.reprojection_xy * c.y + uniforms.reprojection_shift_x,
+                     uniforms.reprojection_yx * c.x + uniforms.reprojection_yy * c.y + uniforms.reprojection_shift_y) + 0.5;
+    } else {
+        float2 q = (uv * 2.0 - 1.0) * float2(uniforms.output_width / uniforms.output_height, -1.0);
+        float3 dir = normalize(q.x * triple(uniforms.camera, 3) + q.y * triple(uniforms.camera, 6) + uniforms.focal * triple(uniforms.camera, 9));
+        // Sky has no depth: only the turn of the head moves it.
+        float3 rel = depth > 0.0 ? (triple(uniforms.camera, 0) - triple(uniforms.previous_camera, 0)) + dir * depth : dir;
+        float3 v = float3(dot(rel, triple(uniforms.previous_camera, 3)), dot(rel, triple(uniforms.previous_camera, 6)),
+                          dot(rel, triple(uniforms.previous_camera, 9)));
+        if (v.z <= 1e-9) seen = false;
+        float2 screen = v.xy / max(v.z, 1e-9) * uniforms.focal;
+        was = float2(screen.x * uniforms.output_height / uniforms.output_width, -screen.y) * 0.5 + 0.5;
+    }
+    if (any(was < 0.0) || any(was > 1.0)) seen = false;
+    return was;
+}
+
+kernel void resolve(constant Uniforms &uniforms [[buffer(0)]],
+                    texture2d<float> scene_texture [[texture(0)]],
+                    texture2d<float> history [[texture(1)]],
+                    texture2d<float, access::write> target [[texture(2)]],
+                    uint2 id [[thread_position_in_grid]]) {
+    float2 out_size = float2(uniforms.output_width, uniforms.output_height);
+    float2 uv = (float2(id) + 0.5) / out_size;
+    Neighbourhood around = gather(uniforms, scene_texture, uv);
+
+    bool seen = uniforms.has_history > 0.5;
+    float2 was = reproject(uniforms, uv, around.depth, seen);
+
+    float3 result = around.color;
+    float total = around.trust;
+    if (seen) {
+        bool still = uniforms.max_weight > 20.0;
+        float4 past = still ? history.read(id) : sharp_sample(history, was, out_size);
+        float3 kept_color = to_ycc(past.rgb);
+        if (!still) {
+            float3 mean = around.mean / around.count;
+            float3 dev = sqrt(max(around.square / around.count - mean * mean, 0.0)) * 1.4 + 0.002;
+            kept_color = clamp(kept_color, min(mean - dev, around.color), max(mean + dev, around.color));
+        }
+        float kept = min(past.a, uniforms.max_weight);
+        total = kept + around.trust;
+        result = (kept_color * kept + around.color * around.trust) / total;
+    }
+    target.write(float4(from_ycc(result), total), id);
+}
+
+kernel void bloom(constant Uniforms &uniforms [[buffer(0)]],
+                  texture2d<float> image [[texture(0)]],
+                  texture2d<float, access::write> target [[texture(1)]],
+                  uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(target.get_width(), target.get_height());
+    float2 uv = (float2(id) + 0.5) / size, o = 0.25 / size;
+    float3 c = 0.25 * (image.sample(s, uv + float2(-o.x, -o.y)).rgb + image.sample(s, uv + float2(o.x, -o.y)).rgb +
+                       image.sample(s, uv + float2(-o.x, o.y)).rgb + image.sample(s, uv + o).rgb);
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    target.write(float4(c * smoothstep(0.35, 1.5, l), 1.0), id);
+}
+
+static float3 soft_mip(texture2d<float> t, float2 uv, float level) {
+    constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    float2 o = 0.75 * exp2(level) / float2(t.get_width(), t.get_height());
+    float3 c = t.sample(s, uv, metal::level(level)).rgb * 0.25;
+    c += 0.125 * (t.sample(s, uv + float2(o.x, 0), metal::level(level)).rgb + t.sample(s, uv - float2(o.x, 0), metal::level(level)).rgb +
+                  t.sample(s, uv + float2(0, o.y), metal::level(level)).rgb + t.sample(s, uv - float2(0, o.y), metal::level(level)).rgb);
+    c += 0.0625 * (t.sample(s, uv + o, metal::level(level)).rgb + t.sample(s, uv - o, metal::level(level)).rgb +
+                   t.sample(s, uv + float2(o.x, -o.y), metal::level(level)).rgb + t.sample(s, uv + float2(-o.x, o.y), metal::level(level)).rgb);
+    return c;
+}
+
+// Filmic curve that tops out at the display's headroom (1 on SDR, more on XDR).
+static float3 film(float3 x, float top) {
+    float3 y = (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+    float3 extra = max(x - 1.2, 0.0);
+    return y + (top - 1.0) * extra / (extra + 2.5);
+}
+
+kernel void present(constant Uniforms &uniforms [[buffer(0)]],
+                    texture2d<float> image [[texture(0)]],
+                    texture2d<float> glow [[texture(1)]],
+                    texture2d<float, access::write> target [[texture(2)]],
+                    uint2 id [[thread_position_in_grid]]) {
+    float2 size = float2(uniforms.output_width, uniforms.output_height), uv = (float2(id) + 0.5) / size;
+    float3 c = image.read(id).rgb;
+    c += 0.10 * soft_mip(glow, uv, 1.0) + 0.09 * soft_mip(glow, uv, 2.5) + 0.07 * soft_mip(glow, uv, 4.0) + 0.05 * soft_mip(glow, uv, 5.5);
+    float2 q = (uv - 0.5) * float2(size.x / size.y, 1.0);
+    c *= mix(1.0, 0.62, smoothstep(0.35, 1.15, length(q)));
+    c = film(c * uniforms.exposure, uniforms.headroom);
+    float grey = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = max(mix(float3(grey), c, 1.08), 0.0) * uniforms.fade * uniforms.fade;
+    // Break up gradients the eye would see as bands.
+    float noise = fract(52.9829189 * fract(dot(float2(id) + 5.588238 * fract(uniforms.frame / 64.0) * 64.0, float2(0.06711056, 0.00583715))));
+    c += (noise - 0.5) / 400.0 * sqrt(c + 0.001);
+    target.write(float4(max(c, 0.0), 1.0), id);
+}
+"#

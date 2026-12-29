@@ -1,0 +1,62 @@
+/// Per-frame parameters, laid out exactly like `Uniforms` in the shader source.
+namespace fractal_flyer
+
+/// Room for the start of every skip level.
+const SKIP_LEVEL_SLOTS: u64 = 24
+
+@derive(Copy)
+@repr(C)
+pub struct Uniforms {
+    scene_width: f32 = 1.0
+    scene_height: f32 = 1.0
+    output_width: f32 = 1.0
+    output_height: f32 = 1.0
+    jitter_x: f32 = 0.0
+    jitter_y: f32 = 0.0
+    world: f32 = 0.0
+    limit: f32 = 0.0
+    offset_x: f32 = 0.0
+    offset_y: f32 = 0.0
+    right_x: f32 = 0.0
+    right_y: f32 = 0.0
+    up_x: f32 = 0.0
+    up_y: f32 = 0.0
+    pixel: f32 = 0.0
+    julia: f32 = 0.0
+    reprojection_xx: f32 = 1.0
+    reprojection_xy: f32 = 0.0
+    reprojection_yx: f32 = 0.0
+    reprojection_yy: f32 = 1.0
+    reprojection_shift_x: f32 = 0.0
+    reprojection_shift_y: f32 = 0.0
+    primary_length: f32 = 0.0
+    critical_length: f32 = 0.0
+    /// Eye, right, up and ahead, three floats each.
+    camera: [f32; 12] = [0.0; 12]
+    previous_camera: [f32; 12] = [0.0; 12]
+    focal: f32 = 1.6
+    morph: f32 = 0.0
+    torch: f32 = 0.6
+    has_history: f32 = 0.0
+    max_weight: f32 = 8.0
+    fade: f32 = 1.0
+    headroom: f32 = 1.0
+    time: f32 = 0.0
+    exposure: f32 = 1.0
+    phase: f32 = 0.0
+    frame: f32 = 0.0
+    skip_levels: f32 = 0.0
+    /// 1 when the view is wide enough to iterate in plain `f32` around the centre.
+    direct: f32 = 0.0
+    center_x: f32 = 0.0
+    center_y: f32 = 0.0
+    julia_x: f32 = 0.0
+    julia_y: f32 = 0.0
+    padding: [f32; 3] = [0.0; 3]
+    palette: [f32; 32] = [0.0; 32]
+    skip_start: [u32; 24] = [0; 24]
+}
+
+test "Uniforms is as large as the shader expects" {
+    assert std.mem.size_of<Uniforms>() == (24 + 24 + 12 + 8 + 32 + 24) * 4
+}

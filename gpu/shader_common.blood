@@ -1,0 +1,40 @@
+/// Metal shared by every kernel: the uniforms and the palette.
+namespace fractal_flyer
+
+const SHADER_COMMON: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Must match `Uniforms` in gpu/uniforms.blood, field for field.
+struct Uniforms {
+    float scene_width, scene_height, output_width, output_height;
+    float jitter_x, jitter_y, world, limit;
+    // Flat worlds: pixel offset -> plane offset from the reference orbit.
+    float offset_x, offset_y, right_x, right_y;
+    float up_x, up_y, pixel, julia;
+    // Flat worlds: current uv -> previous uv.
+    float reprojection_xx, reprojection_xy, reprojection_yx, reprojection_yy;
+    float reprojection_shift_x, reprojection_shift_y, primary_length, critical_length;
+    // Solid worlds: camera now and one frame ago.
+    float camera[12];
+    float previous_camera[12];
+    float focal, morph, torch, has_history;
+    float max_weight, fade, headroom, time;
+    float exposure, phase, frame, skip_levels;
+    // Wide views only: plane position of the centre, and the Julia constant.
+    float direct, center_x, center_y, julia_x, julia_y, padding0, padding1, padding2;
+    float palette[32];
+    uint skip_start[24];
+};
+
+static float3 triple(constant float *values, int first) { return float3(values[first], values[first + 1], values[first + 2]); }
+
+static float3 palette(constant Uniforms &uniforms, float t) {
+    float position = fract(t) * 8.0;
+    int stop = int(position) & 7;
+    int next = (stop + 1) & 7;
+    float blend = position - floor(position);
+    blend = blend * blend * (3.0 - 2.0 * blend);
+    return mix(triple(uniforms.palette, stop * 4), triple(uniforms.palette, next * 4), blend);
+}
+"#

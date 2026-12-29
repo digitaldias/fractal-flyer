@@ -1,0 +1,34 @@
+/// The orbits and skip table as flat `f32` arrays for the GPU.
+namespace fractal_flyer
+
+/// `f32`s per skip entry: the two coefficients, the reach and one of padding.
+const SKIP_FLOATS: u64 = 6
+
+/// Interleaved real and imaginary parts.
+pub fn Orbit.pack(orbit: Orbit) -> Vec<f32> {
+    let floats = Vec.with_capacity<f32>(orbit.len() * 2 + 2)
+    for i in 0..orbit.len() {
+        floats.push(orbit.re[i].to_f32())
+        floats.push(orbit.im[i].to_f32())
+    }
+    // Metal refuses empty buffers.
+    if orbit.len() == 0 {
+        floats.push(0.0)
+        floats.push(0.0)
+    }
+    floats
+}
+
+pub fn SkipTable.pack(table: SkipTable) -> Vec<f32> {
+    let floats = Vec.with_capacity<f32>(table.entries.len() * SKIP_FLOATS + SKIP_FLOATS)
+    for entry in table.entries {
+        floats.push(entry.ax.to_f32())
+        floats.push(entry.ay.to_f32())
+        floats.push(entry.bx.to_f32())
+        floats.push(entry.by.to_f32())
+        floats.push(entry.reach.to_f32())
+        floats.push(0.0)
+    }
+    if floats.len() == 0 { return Vec.filled<f32>(SKIP_FLOATS, 0.0) }
+    floats
+}

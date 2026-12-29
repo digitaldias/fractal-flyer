@@ -1,0 +1,16 @@
+FRACTAL FLYER
+
+Needs a Mac with Apple silicon (M1 or later) and macOS 15 or later.
+
+This is a hobby build without an Apple developer certificate, so macOS blocks it
+the first time:
+
+  1. Drag Fractal Flyer to your Applications folder and open it.
+     macOS says it cannot verify the app. Click Done.
+  2. Open System Settings > Privacy & Security and scroll down to Security.
+     Click Open Anyway next to Fractal Flyer, then confirm.
+
+You only do this once.
+
+A guided tour starts by itself. Steer at any time to take over.
+W dives, drag moves, 1-6 change world, H shows every key.

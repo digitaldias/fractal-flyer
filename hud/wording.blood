@@ -1,0 +1,85 @@
+/// Turns raw numbers into something a person can feel.
+namespace fractal_flyer
+
+const SUPERSCRIPTS: [str; 10] = ["⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"]
+
+priv fn superscript(number: u64) -> str {
+    if number < 10 { return SUPERSCRIPTS[number].clone() }
+    "${superscript(number / 10)}${SUPERSCRIPTS[number % 10]}"
+}
+
+/// `48×` when small, `3.2 × 10¹⁴` when not.
+pub fn magnification_text(zoom: f64) -> str {
+    if zoom < 1000.0 {
+        return "${std.text.fmt_f64_fixed(zoom, if zoom < 10.0 { 1 } else { 0 })}×"
+    }
+    let power = zoom.log10().floor()
+    let ten: f64 = 10.0
+    let lead = zoom / ten.pow(power)
+    "${std.text.fmt_f64_fixed(lead, 1)} × 10${superscript(power.to_u64())}"
+}
+
+@derive(Copy)
+priv struct Yardstick {
+    meters: f64
+    name_index: u64
+}
+
+/// Width of the screen the whole set started out on.
+const LAPTOP_SCREEN_METERS: f64 = 0.34
+
+/// Things of known size, smallest first; `name_index` points into `YARDSTICK_NAMES`.
+const YARDSTICKS: [Yardstick; 13] = [
+    Yardstick { meters: 110.0, name_index: 0 }
+    Yardstick { meters: 8849.0, name_index: 1 }
+    Yardstick { meters: 1700000.0, name_index: 2 }
+    Yardstick { meters: 12742000.0, name_index: 3 }
+    Yardstick { meters: 384400000.0, name_index: 4 }
+    Yardstick { meters: 1392700000.0, name_index: 5 }
+    Yardstick { meters: 149600000000.0, name_index: 6 }
+    Yardstick { meters: 9000000000000.0, name_index: 7 }
+    Yardstick { meters: 9460700000000000.0, name_index: 8 }
+    Yardstick { meters: 40200000000000000.0, name_index: 9 }
+    Yardstick { meters: 9.5e20, name_index: 10 }
+    Yardstick { meters: 2.4e22, name_index: 11 }
+    Yardstick { meters: 8.8e26, name_index: 12 }
+]
+
+const YARDSTICK_NAMES: [str; 13] = [
+    "a football pitch", "Mount Everest", "Norway, end to end", "the Earth", "the distance to the Moon", "the Sun",
+    "the distance to the Sun", "the orbit of Neptune", "a light-year", "the distance to the nearest star",
+    "the Milky Way", "the distance to Andromeda", "the observable universe",
+]
+
+/// How big the whole fractal would be at this zoom if it started out as wide as a laptop screen.
+pub fn size_story(zoom: f64) -> str {
+    let meters = zoom * LAPTOP_SCREEN_METERS
+    let best: Option<Yardstick> = .None
+    for yardstick in YARDSTICKS {
+        if meters >= yardstick.meters { best = .Some(yardstick) }
+    }
+    let .Some(largest) = best else { return "The whole set would still fit in this room" }
+    let times = meters / largest.meters
+    let name = YARDSTICK_NAMES[largest.name_index]
+    if times < 2.0 { return "The whole set is now bigger than $name" }
+    if times < 1000.0 { return "The whole set is now ${std.text.fmt_f64_fixed(times, 0)}× $name" }
+    "The whole set is now thousands of times $name"
+}
+
+pub fn distance_text(distance: f64) -> str {
+    if distance >= 0.1 { return std.text.fmt_f64_fixed(distance, 2) }
+    if distance >= 0.001 { return std.text.fmt_f64_fixed(distance, 4) }
+    std.text.fmt_f64_fixed(distance, 6)
+}
+
+test "magnification reads naturally at every depth" {
+    assert magnification_text(1.0) == "1.0×"
+    assert magnification_text(48.2) == "48×"
+    assert magnification_text(3.24e14) == "3.2 × 10¹⁴"
+}
+
+test "size stories climb from the room to the universe" {
+    assert size_story(1.0) == "The whole set would still fit in this room"
+    assert size_story(4.0e7) == "The whole set is now bigger than the Earth"
+    assert size_story(1.0e28) == "The whole set is now 4× the observable universe"
+}

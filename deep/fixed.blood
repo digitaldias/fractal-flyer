@@ -1,0 +1,126 @@
+/// 256-bit two's-complement fixed point: 64 integer bits and 192 fraction bits (about 57 decimal
+/// digits after the point), which is what lets the camera keep diving long after `f64` runs out.
+namespace fractal_flyer
+
+@derive(Copy, Eq)
+pub struct Fixed {
+    /// Limbs from least to most significant; `integer` is the signed integer part.
+    low: u64 = 0
+    middle: u64 = 0
+    high: u64 = 0
+    integer: u64 = 0
+}
+
+const TWO_POW_64: f64 = 18446744073709551616.0
+const ONE_TENTH: Fixed = Fixed { low: 0x9999_9999_9999_999A, middle: 0x9999_9999_9999_9999, high: 0x1999_9999_9999_9999, integer: 0 }
+/// Longest whole part `parse` accepts.
+const MAX_WHOLE_DIGITS: u64 = 9
+
+pub fn Fixed.is_negative(value: Fixed) -> bool { value.integer >> 63 == 1 }
+
+@overflow(wrap)
+pub fn Fixed.add(left: Fixed, right: Fixed) -> Fixed {
+    let low = left.low + right.low
+    let low_carry: u64 = if low < left.low { 1 } else { 0 }
+    let middle_sum = left.middle + right.middle
+    let middle = middle_sum + low_carry
+    let middle_carry: u64 = if middle_sum < left.middle || middle < middle_sum { 1 } else { 0 }
+    let high_sum = left.high + right.high
+    let high = high_sum + middle_carry
+    let high_carry: u64 = if high_sum < left.high || high < high_sum { 1 } else { 0 }
+    Fixed { low, middle, high, integer: left.integer + right.integer + high_carry }
+}
+
+pub fn Fixed.neg(value: Fixed) -> Fixed {
+    Fixed { low: ~value.low, middle: ~value.middle, high: ~value.high, integer: ~value.integer }.add(Fixed { low: 1 })
+}
+
+pub fn Fixed.sub(left: Fixed, right: Fixed) -> Fixed { left.add(right.neg()) }
+
+pub fn Fixed.abs(value: Fixed) -> Fixed { if value.is_negative() { value.neg() } else { value } }
+
+/// One step of a schoolbook multiply: `sum + x * y + carry`, as `(low, high)`.
+@inline
+@overflow(wrap)
+priv fn multiply_add(sum: u64, x: u64, y: u64, carry: u64) -> (u64, u64) {
+    let product_low = x * y
+    let product_high = x.mul_hi(y)
+    let with_sum = product_low + sum
+    let sum_overflow: u64 = if with_sum < product_low { 1 } else { 0 }
+    let with_carry = with_sum + carry
+    let carry_overflow: u64 = if with_carry < with_sum { 1 } else { 0 }
+    (with_carry, product_high + sum_overflow + carry_overflow)
+}
+
+/// Product, truncated to 192 fraction bits. Both magnitudes must stay below 2^31.
+pub fn Fixed.mul(left: Fixed, right: Fixed) -> Fixed {
+    let x = left.abs()
+    let y = right.abs()
+    let x_limbs: [u64; 4] = [x.low, x.middle, x.high, x.integer]
+    let y_limbs: [u64; 4] = [y.low, y.middle, y.high, y.integer]
+    let product: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let step = multiply_add(product[i + j], x_limbs[i], y_limbs[j], carry)
+            product[i + j] = step.0
+            carry = step.1
+        }
+        product[i + 4] = carry
+    }
+    let magnitude = Fixed { low: product[3], middle: product[4], high: product[5], integer: product[6] }
+    if left.is_negative() != right.is_negative() { magnitude.neg() } else { magnitude }
+}
+
+pub fn Fixed.from_f64(number: f64) -> Fixed {
+    let magnitude = number.abs()
+    let integer = magnitude.floor()
+    let high = (magnitude - integer) * TWO_POW_64
+    let middle = (high - high.floor()) * TWO_POW_64
+    let low = (middle - middle.floor()) * TWO_POW_64
+    let fixed = Fixed { low: low.to_u64(), middle: middle.to_u64(), high: high.to_u64(), integer: integer.to_u64() }
+    if number < 0.0 { fixed.neg() } else { fixed }
+}
+
+/// Nearest `f64`; tiny values keep full relative precision because the leading limb dominates.
+pub fn Fixed.to_f64(value: Fixed) -> f64 {
+    let magnitude = value.abs()
+    let number = magnitude.integer.to_f64()
+        + (magnitude.high.to_f64() + (magnitude.middle.to_f64() + magnitude.low.to_f64() / TWO_POW_64) / TWO_POW_64) / TWO_POW_64
+    if value.is_negative() { -number } else { number }
+}
+
+/// Reads plain decimal text such as `-0.7436438870371587`; anything else is `.None`.
+pub fn Fixed.parse(text: str) -> Option<Fixed> {
+    let bytes: [u8] = text
+    let negative = bytes.len() > 0 && bytes[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    let point = find_point(bytes, start)?
+    if point == start || point - start > MAX_WHOLE_DIGITS { return .None }
+    let whole: u64 = 0
+    for i in start..point {
+        whole = whole * 10 + (bytes[i] - '0').to_u64()
+    }
+    let fraction = Fixed {}
+    let i = bytes.len()
+    while i > point + 1 {
+        i -= 1
+        fraction = fraction.add(Fixed { integer: (bytes[i] - '0').to_u64() }).mul(ONE_TENTH)
+    }
+    let magnitude = fraction.add(Fixed { integer: whole })
+    .Some(if negative { magnitude.neg() } else { magnitude })
+}
+
+/// Where the decimal point sits (the end when there is none); `.None` if the text is not a number.
+priv fn find_point(bytes: [u8], start: u64) -> Option<u64> {
+    let point = bytes.len()
+    for i in start..bytes.len() {
+        if bytes[i] == '.' {
+            if point != bytes.len() { return .None }
+            point = i
+        } else if bytes[i] < '0' || bytes[i] > '9' {
+            return .None
+        }
+    }
+    .Some(point)
+}

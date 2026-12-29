@@ -1,0 +1,30 @@
+/// macOS virtual key codes and modifier masks.
+namespace fractal_flyer
+
+const KEY_A: u64 = 0
+const KEY_S: u64 = 1
+const KEY_D: u64 = 2
+const KEY_F: u64 = 3
+const KEY_H: u64 = 4
+const KEY_C: u64 = 8
+const KEY_Q: u64 = 12
+const KEY_W: u64 = 13
+const KEY_E: u64 = 14
+const KEY_R: u64 = 15
+const KEY_T: u64 = 17
+const KEY_U: u64 = 32
+const KEY_P: u64 = 35
+const KEY_J: u64 = 38
+const KEY_SPACE: u64 = 49
+const KEY_ESCAPE: u64 = 53
+const KEY_LEFT: u64 = 123
+const KEY_RIGHT: u64 = 124
+const KEY_DOWN: u64 = 125
+const KEY_UP: u64 = 126
+/// Digit row, 1 to 6. The codes follow key positions, so they suit any keyboard layout.
+const KEY_DIGITS: [u64; 6] = [18, 19, 20, 21, 23, 22]
+/// Keys below this are tracked as held.
+const KEY_COUNT: u64 = 128
+
+const MOD_SHIFT: u64 = 0x20000
+const MOD_COMMAND: u64 = 0x100000

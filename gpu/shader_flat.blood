@@ -1,0 +1,209 @@
+/// Metal for the escape-time worlds: direct iteration, perturbation and colouring.
+namespace fractal_flyer
+
+const SHADER_FLAT: str = r#"
+struct Skip { float2 a; float2 b; float reach; float pad; };
+
+// A pixel's iteration so far.
+struct Escape {
+    float2 z;
+    // Derivative in units of pixels, so it stays in range at any depth; `derivative_y` only for folds.
+    float2 derivative, derivative_y;
+    float size;
+    // |d z_n / d z_1|². It collapses only inside the set, which ends those pixels early.
+    float inner;
+    int n;
+    bool escaped;
+};
+
+// Where the pixel starts, relative to the reference orbit.
+struct Pixel {
+    float2 delta, delta_c;
+    float grow;
+    bool julia, folds;
+};
+
+static float2 complex_multiply(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+static float diff_abs(float c, float d) {
+    float sum = c + d;
+    if (c >= 0.0) return sum >= 0.0 ? d : -(2.0 * c + d);
+    return sum > 0.0 ? 2.0 * c + d : -d;
+}
+
+// Chain rule through the folded map: d/dx in `derivative`, d/dy in `derivative_y`.
+static void fold_derivatives(thread Escape &state, float2 z, float grow) {
+    float sign_xy = z.x * z.y < 0.0 ? 2.0 : -2.0;
+    float2 der = state.derivative, der_y = state.derivative_y;
+    state.derivative = float2(2.0 * (z.x * der.x - z.y * der.y) + grow, sign_xy * (z.x * der.y + z.y * der.x));
+    state.derivative_y = float2(2.0 * (z.x * der_y.x - z.y * der_y.y), sign_xy * (z.x * der_y.y + z.y * der_y.x) + grow);
+}
+
+// Wide views fit in plain f32: iterate z itself, no reference needed.
+static void iterate_direct(constant Uniforms &uniforms, float2 offset_px, Pixel pixel, thread Escape &state) {
+    int limit = int(uniforms.limit);
+    float2 c = float2(uniforms.center_x, uniforms.center_y) + offset_px.x * float2(uniforms.right_x, uniforms.right_y) +
+               offset_px.y * float2(uniforms.up_x, uniforms.up_y);
+    if (pixel.julia) { state.z = c; c = float2(uniforms.julia_x, uniforms.julia_y); }
+    else if (!pixel.folds) {
+        // Skip points inside the main cardioid and the period-2 bulb.
+        float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
+        if (q * (q + c.x - 0.25) < 0.25 * c.y * c.y || dot(c + float2(1, 0), c + float2(1, 0)) < 0.0625) state.n = limit;
+    }
+    state.size = dot(state.z, state.z);
+    while (state.n < limit) {
+        float2 z = state.z;
+        if (pixel.folds) {
+            fold_derivatives(state, z, pixel.grow);
+            state.z = float2(z.x * z.x - z.y * z.y, -2.0 * abs(z.x * z.y)) + c;
+        } else {
+            state.derivative = 2.0 * complex_multiply(z, state.derivative) + float2(pixel.grow, 0.0);
+            state.z = float2((z.x - z.y) * (z.x + z.y), 2.0 * z.x * z.y) + c;
+        }
+        state.n++;
+        state.size = dot(state.z, state.z);
+        if (state.size > 65536.0) { state.escaped = true; break; }
+        state.inner *= 4.0 * state.size;
+        if (state.inner < 1e-14) break;
+    }
+    state.n = state.escaped ? state.n : limit;
+}
+
+// Jumps as far ahead as the skip table allows from orbit index `m`; returns the steps taken.
+static int try_skip(constant Uniforms &uniforms, device const Skip *skips, Pixel pixel, int m, thread float2 &delta,
+                    thread Escape &state) {
+    float reach = max(abs(delta.x), abs(delta.y));
+    int levels = int(uniforms.skip_levels);
+    // SKIP_CEILING in deep/skips.blood: no entry reaches further, so most turns read nothing.
+    if (!(reach < 0.0008 && levels > 2 && m > 0 && ((m - 1) & 3) == 0)) return 0;
+    uint at = uint(m - 1);
+    int top = min(int(ctz(at)), levels - 1);
+    uint found = 0;
+    int jump = 0;
+    // Reach only shrinks with length: climb until the first miss.
+    for (int level = 2; level <= top; level++) {
+        uint i = uniforms.skip_start[level] + (at >> uint(level));
+        if (i >= uniforms.skip_start[level + 1] || state.n + (1 << level) > int(uniforms.limit) || reach >= skips[i].reach) break;
+        found = i;
+        jump = 1 << level;
+    }
+    if (jump > 0) {
+        Skip entry = skips[found];
+        delta = complex_multiply(entry.a, delta) + complex_multiply(entry.b, pixel.delta_c);
+        state.derivative = complex_multiply(entry.a, state.derivative) + entry.b * pixel.grow;
+        state.inner *= dot(entry.a, entry.a);
+    }
+    return jump;
+}
+
+// One ordinary perturbation step around the reference value `Z`.
+static void perturb(Pixel pixel, float2 Z, thread float2 &delta, thread Escape &state) {
+    float2 d = delta;
+    float2 full = Z + d;
+    if (state.n > 0) state.inner *= 4.0 * dot(full, full);
+    if (pixel.folds) {
+        fold_derivatives(state, full, pixel.grow);
+        float cross = Z.x * d.y + d.x * Z.y + d.x * d.y;
+        delta = float2((2.0 * Z.x + d.x) * d.x - (2.0 * Z.y + d.y) * d.y, -2.0 * diff_abs(Z.x * Z.y, cross)) + pixel.delta_c;
+    } else {
+        state.derivative = 2.0 * complex_multiply(full, state.derivative) + float2(pixel.grow, 0.0);
+        delta = complex_multiply(2.0 * Z + d, d) + pixel.delta_c;
+    }
+}
+
+static void iterate_perturbed(constant Uniforms &uniforms, device const float2 *primary_orbit,
+                              device const float2 *critical_orbit, device const Skip *skips, Pixel pixel,
+                              thread Escape &state) {
+    device const float2 *orbit = primary_orbit;
+    int last = int(uniforms.primary_length) - 1;
+    int limit = int(uniforms.limit);
+    int m = 0;
+    bool on_primary = true;
+    float2 delta = pixel.delta;
+    while (!state.escaped && state.n < limit) {
+        int jump = on_primary ? try_skip(uniforms, skips, pixel, m, delta, state) : 0;
+        if (jump > 0) {
+            m += jump;
+            state.n += jump;
+        } else {
+            perturb(pixel, orbit[m], delta, state);
+            m += 1;
+            state.n += 1;
+        }
+        state.z = orbit[m] + delta;
+        state.size = dot(state.z, state.z);
+        if (state.size > 65536.0) { state.escaped = true; break; }
+        if (state.inner < 1e-14) break;
+        if (state.size < dot(delta, delta) || m >= last) {
+            delta = state.z;
+            m = 0;
+            orbit = critical_orbit;
+            last = int(uniforms.critical_length) - 1;
+            on_primary = pixel.julia ? false : true;
+        }
+    }
+}
+
+static float3 escape_color(constant Uniforms &uniforms, bool folds, Escape state) {
+    float2 z = state.z;
+    float len = sqrt(state.size);
+    float smooth_n = float(state.n) + 1.0 - log2(max(log2(len) / 8.0, 1e-6));
+    float slope;
+    float2 normal;
+    if (folds) {
+        float2 gradient = float2(dot(z, state.derivative), dot(z, state.derivative_y)) / len;
+        slope = length(gradient);
+        normal = gradient / max(slope, 1e-20);
+    } else {
+        float2 der = state.derivative;
+        slope = length(der);
+        // Direction of steepest escape: z / z' as a unit complex number.
+        float2 direction = float2(z.x * der.x + z.y * der.y, z.y * der.x - z.x * der.y);
+        normal = normalize(direction + 1e-30);
+    }
+    // Distance to the set in output pixels.
+    float dist = len * log(len) * 2.0 / max(slope, 1e-20);
+
+    float t = 0.55 * log2(max(smooth_n, 0.0) + 6.0) + 0.018 * smooth_n / (1.0 + 0.002 * smooth_n);
+    float3 base = palette(uniforms, t * 0.5 + uniforms.phase);
+    // Emboss by lighting the potential field like a relief map.
+    float2 light = normalize(float2(-0.7, 0.75));
+    float lambert = (dot(normal, light) + 1.35) / 2.35;
+    float relief = smoothstep(60.0, 0.0, dist) * 0.75 + 0.25;
+    float shade = mix(1.0, 0.35 + 1.05 * lambert, relief);
+    // Filaments thinner than a pixel dim towards black; just outside them a rim glows.
+    float edge = smoothstep(0.0, 1.6, dist);
+    float rim = exp(-dist * 0.11) * edge;
+    float3 color = base * shade * mix(0.12, 1.0, edge);
+    color += (0.35 + base) * rim * rim * 0.9 * lambert;
+    return color;
+}
+
+static float4 flat_world(constant Uniforms &uniforms, float2 offset_px,
+                         device const float2 *primary_orbit, device const float2 *critical_orbit,
+                         device const Skip *skips) {
+    Pixel pixel;
+    pixel.julia = uniforms.julia > 0.5;
+    pixel.folds = uniforms.world > 1.5;
+    float2 offset = float2(uniforms.offset_x, uniforms.offset_y) + offset_px.x * float2(uniforms.right_x, uniforms.right_y) +
+                    offset_px.y * float2(uniforms.up_x, uniforms.up_y);
+    pixel.delta_c = pixel.julia ? float2(0.0) : offset;
+    pixel.delta = pixel.julia ? offset : float2(0.0);
+    pixel.grow = pixel.julia ? 0.0 : uniforms.pixel;
+
+    Escape state;
+    state.z = float2(0.0);
+    state.derivative = pixel.julia ? float2(uniforms.pixel, 0.0) : float2(0.0);
+    state.derivative_y = pixel.julia ? float2(0.0, uniforms.pixel) : float2(0.0);
+    state.size = 0.0;
+    state.inner = 1.0;
+    state.n = 0;
+    state.escaped = false;
+
+    if (uniforms.direct > 0.5) iterate_direct(uniforms, offset_px, pixel, state);
+    iterate_perturbed(uniforms, primary_orbit, critical_orbit, skips, pixel, state);
+
+    if (!state.escaped) return float4(palette(uniforms, uniforms.phase) * 0.008, 0.0);
+    return float4(escape_color(uniforms, pixel.folds, state), 0.0);
+}
+"#

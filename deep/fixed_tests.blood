@@ -1,0 +1,53 @@
+namespace fractal_flyer
+
+test "Fixed round-trips f64 values, including tiny and negative ones" {
+    let samples: Vec<f64> = [0.0, 1.0, -1.0, 0.1, -0.75, 1.0e-20, -3.5e-31, 3.999]
+    for v in samples {
+        assert Fixed.from_f64(v).to_f64() == v
+    }
+}
+
+test "Fixed add, sub and mul agree with f64 across signs" {
+    let samples: Vec<f64> = [0.5, -0.5, 1.25, -1.75, 0.0009765625, -3.0]
+    for x in samples {
+        for y in samples {
+            let left = Fixed.from_f64(x)
+            let right = Fixed.from_f64(y)
+            assert left.add(right).to_f64() == x + y
+            assert left.sub(right).to_f64() == x - y
+            assert left.mul(right).to_f64() == x * y
+        }
+    }
+}
+
+test "Fixed keeps a 1e-45 offset that f64 would swallow" {
+    let base = Fixed.parse("-0.743643887037158704752191506114774") ?? Fixed {}
+    let moved = base.add(Fixed.from_f64(1.0e-45))
+    let delta = moved.sub(base).to_f64()
+    assert (delta - 1.0e-45).abs() < 1.0e-56
+}
+
+test "Fixed parses and prints decimals" {
+    let value = Fixed.parse("-0.743643887037158704752191506114774131825904205311") ?? Fixed {}
+    assert decimal(value, 40) == "-0.7436438870371587047521915061147741318259"
+    assert (Fixed.parse("2") ?? Fixed {}).to_f64() == 2.0
+    let bad: Vec<str> = ["", "-", ".5", "1.2.3", "1e5", "abc"]
+    for s in bad {
+        assert Fixed.parse(s) is .None
+    }
+}
+
+/// Decimal text with `digits` places, truncated.
+priv fn decimal(value: Fixed, digits: u64) -> str {
+    let magnitude = value.abs()
+    let out: str = if value.is_negative() { "-" } else { "" }
+    out.push_u64(magnitude.integer)
+    out.push(".")
+    let fraction = Fixed { integer: 0, ..magnitude }
+    for _ in 0..digits {
+        let next = fraction.mul(Fixed { integer: 10 })
+        out.push_u64(next.integer)
+        fraction = Fixed { integer: 0, ..next }
+    }
+    out
+}

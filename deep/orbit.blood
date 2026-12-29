@@ -1,0 +1,42 @@
+/// High-precision reference orbits. The GPU has no `f64`, so every pixel only iterates its small
+/// difference from one of these orbits (perturbation), rebasing onto the critical orbit when needed.
+namespace fractal_flyer
+
+/// `|z|²` past this counts as escaped. Large, so smooth colouring has no visible bands.
+pub const BAILOUT: f64 = 65536.0
+
+pub struct Orbit {
+    re: Vec<f64> = []
+    im: Vec<f64> = []
+    escaped: bool = false
+}
+
+pub fn Orbit.len(orbit: Orbit) -> u64 { orbit.re.len() }
+
+/// Iterates `z → z² + c` (or the Burning Ship fold) from `start` until escape or `limit` steps.
+/// The Ship folds with `-2|xy|` so that it floats upright with the y axis pointing up.
+pub fn Orbit.trace(world: World, start: PlanePoint, c: PlanePoint, limit: u64) -> Orbit {
+    let orbit = Orbit {
+        re: Vec.with_capacity<f64>(limit + 1)
+        im: Vec.with_capacity<f64>(limit + 1)
+    }
+    let folds = world is .Ship
+    let z = start
+    for _ in 0..=limit {
+        let x = z.re.to_f64()
+        let y = z.im.to_f64()
+        orbit.re.push(x)
+        orbit.im.push(y)
+        if x * x + y * y > BAILOUT {
+            orbit.escaped = true
+            break
+        }
+        let product = z.re.mul(z.im)
+        let cross = if folds { product.abs().neg() } else { product }
+        z = PlanePoint {
+            re: z.re.sub(z.im).mul(z.re.add(z.im)).add(c.re)
+            im: cross.add(cross).add(c.im)
+        }
+    }
+    orbit
+}

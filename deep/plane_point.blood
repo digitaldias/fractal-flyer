@@ -1,0 +1,24 @@
+/// A point of the complex plane at full 256-bit precision.
+namespace fractal_flyer
+
+@derive(Copy, Eq)
+pub struct PlanePoint {
+    re: Fixed = Fixed {}
+    im: Fixed = Fixed {}
+}
+
+pub fn PlanePoint.from_f64(re: f64, im: f64) -> PlanePoint { PlanePoint { re: Fixed.from_f64(re), im: Fixed.from_f64(im) } }
+
+/// Reads two decimal texts; a part that is not a number counts as zero.
+pub fn PlanePoint.parse(re: str, im: str) -> PlanePoint {
+    PlanePoint { re: Fixed.parse(re) ?? Fixed {}, im: Fixed.parse(im) ?? Fixed {} }
+}
+
+pub fn PlanePoint.shifted(point: PlanePoint, dx: f64, dy: f64) -> PlanePoint {
+    PlanePoint { re: point.re.add(Fixed.from_f64(dx)), im: point.im.add(Fixed.from_f64(dy)) }
+}
+
+/// `to - from` as `f64`, exact to the leading bits however deep both points are.
+pub fn PlanePoint.delta(from: PlanePoint, to: PlanePoint) -> (f64, f64) {
+    (to.re.sub(from.re).to_f64(), to.im.sub(from.im).to_f64())
+}

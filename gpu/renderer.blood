@@ -1,0 +1,225 @@
+/// Owns the Metal objects and turns one `Uniforms` into one finished frame.
+namespace fractal_flyer
+
+pub struct Failure { text: str }
+
+const FORMAT_RGBA16F: u64 = 115
+const FORMAT_R32F: u64 = 55
+const USAGE_READ_WRITE: u64 = 3
+const STORAGE_SHARED: u64 = 0
+const STORAGE_PRIVATE: u64 = 2
+/// Frames the CPU may run ahead; two keeps input latency low.
+const MAX_IN_FLIGHT: u64 = 2
+/// Orbit buffers: primary, critical and skips.
+const ORBIT_BUFFERS: u64 = 3
+/// Threads per threadgroup, on each side.
+const GROUP_SIDE: u64 = 8
+
+@derive(Copy)
+pub struct Pipelines {
+    scene: Obj
+    resolve: Obj
+    bloom: Obj
+    present: Obj
+    sonar: Obj
+}
+
+pub struct Gpu {
+    device: Obj
+    queue: Obj
+    pipelines: Pipelines
+    sonar_texture: Obj
+    /// Scene, two histories and bloom, sized for `size`; empty before the first resize.
+    targets: Vec<Obj> = []
+    size: PixelSize = PixelSize { width: 0, height: 0 }
+    /// Which history was written last (0 or 1).
+    latest: u64 = 0
+    orbits: Vec<Obj> = []
+    in_flight: Vec<Obj> = []
+    /// GPU time of the last finished frame.
+    gpu_ms: f64 = 0.0
+}
+
+/// What kind of texture to make.
+@derive(Copy)
+priv struct TextureSpec {
+    format: u64 = FORMAT_RGBA16F
+    size: PixelSize
+    mipmapped: bool = false
+    storage: u64 = STORAGE_PRIVATE
+}
+
+priv fn pipeline(device: Obj, library: Obj, name: str) -> Obj needs { Cocoa } fails { Failure } {
+    let .Some(function) = Cocoa.new_function(library, ns_string(name)) else { fail Failure { text: "missing kernel $name" } }
+    let error = ErrorSlot { raw: 0 }
+    let .Some(state) = Cocoa.new_pipeline(device, function, mut error) else { fail Failure { text: "$name: ${error.text()}" } }
+    state
+}
+
+priv fn pipelines(device: Obj) -> Pipelines needs { Cocoa } fails { Failure } {
+    let error = ErrorSlot { raw: 0 }
+    let .Some(library) = Cocoa.new_library(device, ns_string(shader_source()), .None, mut error) else {
+        fail Failure { text: "shader: ${error.text()}" }
+    }
+    Pipelines {
+        scene: pipeline(device, library, "scene")?
+        resolve: pipeline(device, library, "resolve")?
+        bloom: pipeline(device, library, "bloom")?
+        present: pipeline(device, library, "present")?
+        sonar: pipeline(device, library, "sonar")?
+    }
+}
+
+priv fn texture(device: Obj, spec: TextureSpec) -> Obj needs { Cocoa } {
+    let descriptor = Cocoa.texture_descriptor(
+        Cocoa.texture_descriptor_class(), spec.format, spec.size.width, spec.size.height, spec.mipmapped
+    )
+    Cocoa.set_usage(descriptor, USAGE_READ_WRITE)
+    Cocoa.set_storage_mode(descriptor, spec.storage)
+    Cocoa.new_texture(device, descriptor)
+}
+
+/// Stand-ins until the first reference is uploaded.
+priv fn empty_orbits(device: Obj) -> Vec<Obj> needs { Cocoa } {
+    let zeros: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let buffers: Vec<Obj> = []
+    for _ in 0..ORBIT_BUFFERS { buffers.push(Cocoa.new_buffer_f32(device, zeros, 24, 0)) }
+    buffers
+}
+
+pub fn Gpu.open() -> Gpu needs { Cocoa } fails { Failure } {
+    let .Some(device) = Cocoa.metal_device() else { fail Failure { text: "this Mac has no Metal GPU" } }
+    let kernels = pipelines(device)?
+    let sonar = TextureSpec { format: FORMAT_R32F, size: PixelSize { width: 1, height: 1 }, storage: STORAGE_SHARED }
+    Gpu {
+        device
+        queue: Cocoa.new_queue(device)
+        pipelines: kernels
+        sonar_texture: texture(device, sonar)
+        orbits: empty_orbits(device)
+    }
+}
+
+priv fn PixelSize.quarter(size: PixelSize) -> PixelSize {
+    PixelSize { width: std.num.max(size.width / 4, 1), height: std.num.max(size.height / 4, 1) }
+}
+
+/// Makes the render targets fit; true when they were replaced, so history is gone.
+pub fn Gpu.resize(mut gpu: Gpu, size: PixelSize) -> bool needs { Cocoa } {
+    if gpu.size.width == size.width && gpu.size.height == size.height { return false }
+    for target in gpu.targets { Cocoa.release(target) }
+    gpu.targets.clear()
+    for _ in 0..3 { gpu.targets.push(texture(gpu.device, TextureSpec { size })) }
+    gpu.targets.push(texture(gpu.device, TextureSpec { size: size.quarter(), mipmapped: true }))
+    gpu.size = size
+    true
+}
+
+/// Replaces the orbit buffers. Frames in flight keep the old ones alive until they finish.
+pub fn Gpu.load_orbits(mut gpu: Gpu, primary: Vec<f32>, critical: Vec<f32>, skips: Vec<f32>) needs { Cocoa } {
+    for buffer in gpu.orbits { Cocoa.release(buffer) }
+    gpu.orbits.clear()
+    gpu.orbits.push(Cocoa.new_buffer_f32(gpu.device, primary, primary.len() * 4, 0))
+    gpu.orbits.push(Cocoa.new_buffer_f32(gpu.device, critical, critical.len() * 4, 0))
+    gpu.orbits.push(Cocoa.new_buffer_f32(gpu.device, skips, skips.len() * 4, 0))
+}
+
+priv fn run_kernel(encoder: Obj, kernel: Obj, uniforms: Uniforms, size: PixelSize) needs { Cocoa } {
+    Cocoa.set_pipeline(encoder, kernel)
+    Cocoa.set_uniforms(encoder, uniforms, std.mem.size_of<Uniforms>(), 0)
+    let grid = Grid { width: size.width, height: size.height, depth: 1 }
+    Cocoa.dispatch(encoder, grid, Grid { width: GROUP_SIDE, height: GROUP_SIDE, depth: 1 })
+}
+
+/// One new scene sample, folded into the history, plus bloom and the distance probe.
+priv fn Gpu.encode_refine(mut gpu: Gpu, commands: Obj, uniforms: Uniforms) needs { Cocoa } {
+    let encoder = Cocoa.compute_encoder(commands)
+    for i in 0..ORBIT_BUFFERS { Cocoa.set_buffer(encoder, gpu.orbits[i], 0, i + 1) }
+    Cocoa.set_texture(encoder, gpu.targets[0], 0)
+    let scene = PixelSize { width: uniforms.scene_width.to_u64(), height: uniforms.scene_height.to_u64() }
+    run_kernel(encoder, gpu.pipelines.scene, uniforms, scene)
+    let next = 1 - gpu.latest
+    Cocoa.set_texture(encoder, gpu.targets[1 + gpu.latest], 1)
+    Cocoa.set_texture(encoder, gpu.targets[1 + next], 2)
+    run_kernel(encoder, gpu.pipelines.resolve, uniforms, gpu.size)
+    gpu.latest = next
+    Cocoa.set_texture(encoder, gpu.targets[1 + next], 0)
+    Cocoa.set_texture(encoder, gpu.targets[3], 1)
+    run_kernel(encoder, gpu.pipelines.bloom, uniforms, gpu.size.quarter())
+    Cocoa.set_texture(encoder, gpu.sonar_texture, 0)
+    run_kernel(encoder, gpu.pipelines.sonar, uniforms, PixelSize { width: 1, height: 1 })
+    Cocoa.end_encoding(encoder)
+    let blit = Cocoa.blit_encoder(commands)
+    Cocoa.generate_mips(blit, gpu.targets[3])
+    Cocoa.end_encoding(blit)
+}
+
+/// The final grade from the history into `target`.
+priv fn Gpu.encode_present(gpu: Gpu, commands: Obj, uniforms: Uniforms, target: Obj) needs { Cocoa } {
+    let encoder = Cocoa.compute_encoder(commands)
+    Cocoa.set_texture(encoder, gpu.targets[1 + gpu.latest], 0)
+    Cocoa.set_texture(encoder, gpu.targets[3], 1)
+    Cocoa.set_texture(encoder, target, 2)
+    run_kernel(encoder, gpu.pipelines.present, uniforms, gpu.size)
+    Cocoa.end_encoding(encoder)
+}
+
+/// Encodes a whole frame into `target` and returns the uncommitted command buffer.
+/// With `refine` false the history is already converged and only the final grade runs.
+pub fn Gpu.encode(mut gpu: Gpu, uniforms: Uniforms, target: Obj, refine: bool) -> Obj needs { Cocoa } {
+    let commands = Cocoa.command_buffer(gpu.queue)
+    if refine { gpu.encode_refine(commands, uniforms) }
+    gpu.encode_present(commands, uniforms, target)
+    commands
+}
+
+/// Commits a frame, first waiting for the oldest one when too many are queued.
+pub fn Gpu.submit(mut gpu: Gpu, commands: Obj) needs { Cocoa } {
+    while gpu.in_flight.len() >= MAX_IN_FLIGHT { gpu.retire_oldest() }
+    gpu.in_flight.push(Cocoa.retain(commands))
+    Cocoa.commit(commands)
+}
+
+priv fn Gpu.retire_oldest(mut gpu: Gpu) needs { Cocoa } {
+    let oldest = gpu.in_flight[0]
+    gpu.in_flight = gpu.in_flight.view_of()[1..].to_vec()
+    Cocoa.wait(oldest)
+    gpu.gpu_ms = (Cocoa.gpu_end(oldest) - Cocoa.gpu_start(oldest)) * 1000.0
+    Cocoa.release(oldest)
+}
+
+pub fn Gpu.finish(mut gpu: Gpu) needs { Cocoa } {
+    while gpu.in_flight.len() > 0 { gpu.retire_oldest() }
+}
+
+/// Distance to the nearest surface as of the last finished frame.
+pub fn Gpu.clearance(gpu: Gpu) -> f64 needs { Cocoa } {
+    let halves: [u16; 2] = [0, 0]
+    Cocoa.read_texture(gpu.sonar_texture, mut halves, 4, Region { x: 0, y: 0, z: 0, width: 1, height: 1, depth: 1 }, 0)
+    std.f32.from_bits(halves[0].to_u32() | halves[1].to_u32() << 16).to_f64()
+}
+
+/// A CPU-readable image to render into.
+pub fn Gpu.readable_target(gpu: Gpu, size: PixelSize) -> Obj needs { Cocoa } {
+    texture(gpu.device, TextureSpec { size, storage: STORAGE_SHARED })
+}
+
+/// Copies a finished `readable_target` into `halves`, four half floats a pixel.
+pub fn read_halves(target: Obj, size: PixelSize, mut halves: Vec<u16>) needs { Cocoa } {
+    let whole = Region { x: 0, y: 0, z: 0, width: size.width, height: size.height, depth: 1 }
+    Cocoa.read_texture(target, mut halves, size.width * 8, whole, 0)
+}
+
+/// Reads a finished `readable_target` back as sRGB bytes.
+pub fn read_rgb(target: Obj, size: PixelSize) -> Vec<u8> needs { Cocoa } {
+    let pixels = size.width * size.height
+    let halves = Vec.filled<u16>(pixels * 4, 0)
+    read_halves(target, size, mut halves)
+    let rgb = Vec.with_capacity<u8>(pixels * 3)
+    for i in 0..pixels {
+        for channel in 0..3 {
+            rgb.push(srgb_byte(std.f16.from_bits(halves[i * 4 + channel]).to_f32()))
+        }
+    }
+    rgb
+}

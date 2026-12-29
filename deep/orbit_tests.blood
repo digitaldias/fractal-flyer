@@ -1,0 +1,84 @@
+namespace fractal_flyer
+
+/// Escape count by iterating in 256-bit fixed point, the ground truth.
+priv fn direct(world: World, start: PlanePoint, c: PlanePoint, limit: u64) -> u64 {
+    std.num.min(Orbit.trace(world, start, c, limit).len() - 1, limit)
+}
+
+/// One view to compare: where, how wide, and how far to iterate.
+priv struct Case {
+    world: World
+    center: PlanePoint
+    julia_constant: PlanePoint = PlanePoint {}
+    radius: f64
+    limit: u64
+}
+
+/// Largest disagreement with `direct` over a grid around the case's centre.
+priv fn worst_gap(case: Case) -> u64 {
+    let world = case.world
+    let julia = world is .Julia
+    let at = case.center
+    let c = case.julia_constant
+    let limit = case.limit
+    let orbits = OrbitSet {
+        primary: Orbit.trace(world, if julia { at } else { PlanePoint {} }, if julia { c } else { at }, limit)
+        critical: Orbit.trace(world, PlanePoint {}, if julia { c } else { at }, limit)
+    }
+    if world is .Mandelbrot { orbits.skips = SkipTable.build(orbits.primary, case.radius * 1.5) }
+    let worst: u64 = 0
+    for i in 0..9 {
+        for j in 0..9 {
+            let dx = (i.to_f64() / 4.0 - 1.0) * case.radius
+            let dy = (j.to_f64() / 4.0 - 1.0) * case.radius
+            let start = if julia { Perturbation { z_x: dx, z_y: dy } } else { Perturbation { c_x: dx, c_y: dy } }
+            let got = probe(world, orbits, start, limit).count
+            let want = if julia {
+                direct(world, at.shifted(dx, dy), c, limit)
+            } else {
+                direct(world, PlanePoint {}, at.shifted(dx, dy), limit)
+            }
+            worst = std.num.max(worst, if got > want { got - want } else { want - got })
+        }
+    }
+    worst
+}
+
+test "perturbation matches direct iteration on the Mandelbrot set" {
+    assert worst_gap(Case { world: .Mandelbrot, center: PlanePoint.from_f64(-0.75, 0.1), radius: 0.05, limit: 400 }) <= 1
+    let seahorse = PlanePoint.from_f64(-0.7436438870371587, 0.13182590420531197)
+    assert worst_gap(Case { world: .Mandelbrot, center: seahorse, radius: 0.0001, limit: 900 }) <= 1
+}
+
+test "perturbation matches direct iteration on a Julia set" {
+    let case = Case {
+        world: .Julia, center: PlanePoint.from_f64(0.1, 0.2), julia_constant: PlanePoint.from_f64(-0.8, 0.156), radius: 0.3, limit: 300
+    }
+    assert worst_gap(case) <= 1
+}
+
+// The Ship is chaotic near its needle: rounding doubles every step, so only the first 80 compare.
+test "perturbation matches direct iteration on the Burning Ship" {
+    assert worst_gap(Case { world: .Ship, center: PlanePoint.from_f64(-1.762, 0.028), radius: 0.02, limit: 80 }) <= 1
+}
+
+test "skipping changes no escape count by more than one and saves most of the work" {
+    let at = PlanePoint.parse("-0.743643887037158704752191506114774", "0.131825904205311970493132056385139")
+    let radius = 1.0e-22
+    let plain_orbits = OrbitSet { primary: Orbit.trace(.Mandelbrot, PlanePoint {}, at, 8000) }
+    let skip_orbits = OrbitSet { primary: Orbit.trace(.Mandelbrot, PlanePoint {}, at, 8000) }
+    skip_orbits.skips = SkipTable.build(skip_orbits.primary, radius)
+    let plain: u64 = 0
+    let fast: u64 = 0
+    for i in 0..12 {
+        let angle = i.to_f64() * 0.55
+        let start = Perturbation { c_x: radius * 0.6 * angle.cos(), c_y: radius * 0.6 * angle.sin() }
+        let without = probe(.Mandelbrot, plain_orbits, start, 8000)
+        let with_skips = probe(.Mandelbrot, skip_orbits, start, 8000)
+        assert without.escaped == with_skips.escaped
+        assert without.count <= with_skips.count + 1 && with_skips.count <= without.count + 1
+        plain += without.work
+        fast += with_skips.work
+    }
+    assert fast * 4 < plain
+}

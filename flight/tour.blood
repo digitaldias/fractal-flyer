@@ -1,0 +1,174 @@
+/// The guided tour: a loop of legs that fly themselves until someone takes the controls.
+namespace fractal_flyer
+
+pub enum Route {
+    /// Straight down towards `re`, `im`, from one radius to another.
+    Dive { re: str, im: str, start_radius: f64, end_radius: f64, spin: f64 }
+    /// The Julia constant circles while the view drifts closer.
+    JuliaCircle { start_angle: f64, sweep_angle: f64, start_radius: f64, end_radius: f64 }
+    /// Four camera keys flown as one smooth curve.
+    Glide { eyes: [Vec3; 4], targets: [Vec3; 4], morph: f64 }
+}
+
+pub struct Leg {
+    world: World
+    palette: u64
+    seconds: f64
+    route: Route
+}
+
+pub const LEG_COUNT: u64 = 7
+/// Seconds a leg takes to fade in, and out.
+const LEG_FADE: f64 = 0.9
+
+pub fn leg(index: u64) -> Leg {
+    match index % LEG_COUNT {
+        // Seahorse valley, to a perfect small copy of the whole set. The spin cancels the copy's
+        // own tilt, so it ends up lying exactly like the original.
+        0 => Leg { world: .Mandelbrot, palette: 1, seconds: 19.0, route: .Dive {
+            re: "-0.7436423016578859461185973194337778358741"
+            im: "0.1318265198125947234991930123055191513101"
+            start_radius: 1.35, end_radius: 6.0e-6, spin: 0.6
+        } }
+        1 => Leg { world: .Bulb, palette: 0, seconds: 20.0, route: .Glide {
+            eyes: [vec3(1.5, -2.4, 1.3), vec3(0.75, -1.45, 0.95), vec3(-0.35, -1.2, 0.72), vec3(-1.15, -1.0, 0.45)]
+            targets: [vec3(0.0, 0.0, 0.0), vec3(0.0, -0.3, 0.45), vec3(0.15, -0.4, 0.55), vec3(0.1, -0.1, 0.35)]
+            morph: 0.0
+        } }
+        2 => Leg { world: .Julia, palette: 2, seconds: 18.0, route: .JuliaCircle {
+            start_angle: 2.98, sweep_angle: -1.15, start_radius: 1.2, end_radius: 0.75
+        } }
+        3 => Leg { world: .Cathedral, palette: 4, seconds: 22.0, route: .Glide {
+            eyes: [vec3(0.9, 0.1, 0.35), vec3(1.1, 0.25, 0.38), vec3(1.35, 0.42, 0.40), vec3(1.6, 0.55, 0.42)]
+            targets: [vec3(1.9, 0.9, 0.3), vec3(2.1, 0.9, 0.35), vec3(2.3, 1.1, 0.5), vec3(2.4, 1.6, 0.6)]
+            morph: 1.0
+        } }
+        // The armada on the needle west of the Burning Ship.
+        4 => Leg { world: .Ship, palette: 3, seconds: 15.0, route: .Dive {
+            re: "-1.7615", im: "0.030", start_radius: 1.35, end_radius: 0.036, spin: 0.0
+        } }
+        5 => Leg { world: .Box, palette: 6, seconds: 20.0, route: .Glide {
+            eyes: [vec3(4.0, -5.4, 3.0), vec3(3.4, -4.0, 2.3), vec3(2.9, -3.1, 2.1), vec3(2.2, -2.75, 1.95)]
+            targets: [vec3(0.0, 0.0, -0.1), vec3(0.6, -0.8, 0.6), vec3(0.9, -1.4, 1.3), vec3(0.2, -1.7, 1.5)]
+            morph: 0.0
+        } }
+        // Twenty-eight decades down, to the edge of what a flight can reach.
+        _ => Leg { world: .Mandelbrot, palette: 0, seconds: 46.0, route: .Dive {
+            re: "-0.045241012238493722003899257929990008274441102"
+            im: "0.986814964283811028935714916588545925757984554"
+            start_radius: 1.35, end_radius: 6.0e-29, spin: 2.6
+        } }
+    }
+}
+
+/// 0..1 with gentle ends and a constant middle.
+pub fn cruise(progress: f64) -> f64 {
+    let ramp = 0.14
+    let x = progress.clamp(0.0, 1.0)
+    if x < ramp { return x * x / (2.0 * ramp * (1.0 - ramp)) }
+    if x > 1.0 - ramp { return 1.0 - (1.0 - x) * (1.0 - x) / (2.0 * ramp * (1.0 - ramp)) }
+    (x - ramp / 2.0) / (1.0 - ramp)
+}
+
+/// Catmull-Rom through four keys, `progress` in 0..1.
+pub fn spline_point(keys: [Vec3; 4], progress: f64) -> Vec3 {
+    let x = progress.clamp(0.0, 1.0) * 3.0
+    let segment = std.num.min(x.to_u64(), 2)
+    let t = x - segment.to_f64()
+    let from = keys[segment]
+    let to = keys[segment + 1]
+    let before = if segment > 0 { keys[segment - 1] } else { from.scale(2.0).sub(to) }
+    let after = if segment < 2 { keys[segment + 2] } else { to.scale(2.0).sub(from) }
+    let t_squared = t * t
+    let t_cubed = t_squared * t
+    before.scale(-0.5 * t_cubed + t_squared - 0.5 * t)
+        .add(from.scale(1.5 * t_cubed - 2.5 * t_squared + 1.0))
+        .add(to.scale(-1.5 * t_cubed + 2.0 * t_squared + 0.5 * t))
+        .add(after.scale(0.5 * t_cubed - 0.5 * t_squared))
+}
+
+pub fn julia_at(angle: f64) -> PlanePoint { PlanePoint.from_f64(0.7885 * angle.cos(), 0.7885 * angle.sin()) }
+
+/// Prepares `view` for the start of a leg.
+pub fn enter_leg(current: Leg, mut view: View) {
+    view.world = current.world
+    view.morph = 0.0
+    if current.route is .Dive { re, im, .. } {
+        // The target itself is the ideal reference: it lies inside the set and never escapes.
+        view.reference.aim(current.world, PlanePoint.parse(re, im), PlanePoint {})
+    }
+}
+
+/// How far and how fast a dive goes.
+@derive(Copy)
+priv struct Descent {
+    start_radius: f64
+    end_radius: f64
+    spin: f64
+}
+
+/// The camera `progress` of the way down towards `goal`, starting from the world's home view.
+priv fn dive_camera(world: World, goal: PlanePoint, descent: Descent, progress: f64) -> FlatCamera {
+    let home = home_flat(world)
+    let eased = cruise(progress)
+    let radius = (descent.start_radius.ln() + (descent.end_radius.ln() - descent.start_radius.ln()) * eased).exp()
+    let from_goal = PlanePoint.delta(goal, home.center)
+    let remaining = (radius - descent.end_radius) / (descent.start_radius - descent.end_radius)
+    let center = goal.shifted(from_goal.0 * remaining, from_goal.1 * remaining)
+    FlatCamera { center, radius, angle: descent.spin * eased }
+}
+
+/// Places the camera `time` seconds into a leg.
+pub fn fly_leg(current: Leg, mut view: View, time: f64) {
+    let progress = time / current.seconds
+    match current.route {
+        .Dive { re, im, start_radius, end_radius, spin } => {
+            let descent = Descent { start_radius, end_radius, spin }
+            view.flat_camera = dive_camera(current.world, PlanePoint.parse(re, im), descent, progress)
+        }
+        .JuliaCircle { start_angle, sweep_angle, start_radius, end_radius } => {
+            view.julia_constant = julia_at(start_angle + sweep_angle * cruise(progress))
+            let radius = start_radius + (end_radius - start_radius) * cruise(progress)
+            view.flat_camera = FlatCamera { center: PlanePoint {}, radius, angle: 0.35 * progress }
+        }
+        .Glide { eyes, targets, morph } => {
+            let eased = cruise(progress)
+            view.solid_camera = SolidCamera.look(spline_point(eyes, eased), spline_point(targets, eased), vec3(0.0, 0.0, 1.0))
+            view.morph = morph
+        }
+    }
+    view.fade = std.f64.clamp(std.f64.min(time, current.seconds - time) / LEG_FADE, 0.0, 1.0)
+}
+
+test "cruise starts at 0, ends at 1 and never turns back" {
+    assert cruise(0.0) == 0.0 && (cruise(1.0) - 1.0).abs() < 1.0e-12
+    let last = -1.0
+    for i in 0..=100u64 {
+        let x = cruise(i.to_f64() / 100.0)
+        assert x > last
+        last = x
+    }
+}
+
+test "a glide passes through its keys" {
+    let keys = [vec3(0.0, 0.0, 0.0), vec3(1.0, 2.0, 0.0), vec3(3.0, 1.0, 1.0), vec3(4.0, 0.0, 0.0)]
+    let point = spline_point(keys, 1.0 / 3.0)
+    assert (point.x - 1.0).abs() < 1.0e-9 && (point.y - 2.0).abs() < 1.0e-9
+    assert (spline_point(keys, 1.0).x - 4.0).abs() < 1.0e-9
+}
+
+test "every dive ends centred on its target at full depth" {
+    let dives: u64 = 0
+    for i in 0..LEG_COUNT {
+        let current = leg(i)
+        if current.route is .Dive { re, im, end_radius, .. } {
+            dives += 1
+            let view = View.open(current.world, 0)
+            fly_leg(current, mut view, current.seconds)
+            assert (view.flat_camera.radius / end_radius - 1.0).abs() < 1.0e-6
+            let miss = PlanePoint.delta(view.flat_camera.center, PlanePoint.parse(re, im))
+            assert std.f64.hypot(miss.0, miss.1) < end_radius * 1.0e-6
+        }
+    }
+    assert dives == 3
+}

@@ -1,0 +1,8 @@
+/// A position on screen in half-heights from the centre: `y` runs -1..1 upwards, `x` -aspect..aspect.
+namespace fractal_flyer
+
+@derive(Copy)
+pub struct ScreenPoint {
+    x: f64 = 0.0
+    y: f64 = 0.0
+}

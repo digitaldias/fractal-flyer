@@ -1,0 +1,77 @@
+/// Flying over a flat world.
+namespace fractal_flyer
+
+/// What steers one frame of flat flight.
+@derive(Copy)
+pub struct FlatGuidance {
+    /// Rich detail a held dive is drawn towards.
+    lure: Option<PlanePoint>
+    range: RadiusRange
+}
+
+const FAST_PAN_BOOST: f64 = 2.4
+
+priv fn Pilot.update_zoom(mut pilot: Pilot, input: Input, boost: f64, dt: f64) {
+    let dive = input.dive_axis()
+    pilot.zoom_speed += input.scroll * 3.2
+    settle(mut pilot.zoom_speed, dive * 1.5 * boost, ease(dt, if dive != 0.0 { 3.0 } else { 3.6 }))
+    if input.double_click { pilot.zoom_speed += 7.0 }
+}
+
+priv fn Pilot.pan_flat(mut pilot: Pilot, input: Input, mut camera: FlatCamera, boost: f64, dt: f64) {
+    let side = std.f64.clamp(input.axis(KEY_D, KEY_A) + input.axis(KEY_RIGHT, KEY_LEFT), -1.0, 1.0)
+    let amount = ease(dt, 5.0)
+    if input.dragging {
+        // The grabbed point follows the hand; the hand's speed carries on after release.
+        camera.pan(ScreenPoint { x: -input.drag_x, y: -input.drag_y })
+        let blend = ease(dt, 18.0)
+        settle(mut pilot.pan_x, -input.drag_x / dt, blend)
+        settle(mut pilot.pan_y, -input.drag_y / dt, blend)
+    } else {
+        settle(mut pilot.pan_x, side * 0.9 * boost, amount)
+        settle(mut pilot.pan_y, input.axis(KEY_UP, KEY_DOWN) * 0.9 * boost, amount)
+        camera.pan(ScreenPoint { x: pilot.pan_x * dt, y: pilot.pan_y * dt })
+    }
+    settle(mut pilot.turn_speed, input.axis(KEY_Q, KEY_E) * 0.8 * boost, amount)
+    camera.turn_at(pilot.turn_speed * dt - input.twist, ScreenPoint {})
+}
+
+/// Scroll and pinch go exactly where you point; a held dive also seeks out detail.
+priv fn Pilot.zoom_flat(mut pilot: Pilot, input: Input, mut camera: FlatCamera, guidance: FlatGuidance, dt: f64) {
+    let lured = input.dive_axis() > 0.0 && guidance.lure is .Some(_)
+    settle(mut pilot.lure_pull, if lured { 1.0 } else { 0.0 }, ease(dt, 4.0))
+    let goal = match guidance.lure {
+        .Some(point) => camera.locate(point)
+        .None => input.cursor
+    }
+    let target_x = input.cursor.x + (goal.x - input.cursor.x) * pilot.lure_pull
+    let target_y = input.cursor.y + (goal.y - input.cursor.y) * pilot.lure_pull
+    let follow = if lured { ease(dt, 6.0) } else { 1.0 }
+    pilot.focus.x += (target_x - pilot.focus.x) * follow
+    pilot.focus.y += (target_y - pilot.focus.y) * follow
+    // Bring the lure towards the middle as it grows.
+    let drift = 0.45 * pilot.lure_pull * dt
+    camera.pan(ScreenPoint { x: pilot.focus.x * drift, y: pilot.focus.y * drift })
+    let focus = pilot.focus
+    camera.zoom_at((-pilot.zoom_speed * dt - input.pinch * 1.3).exp(), focus, guidance.range)
+}
+
+pub fn Pilot.fly_flat(mut pilot: Pilot, input: Input, mut camera: FlatCamera, guidance: FlatGuidance, dt: f64) {
+    let boost = if input.shift { FAST_PAN_BOOST } else { 1.0 }
+    pilot.update_zoom(input, boost, dt)
+    pilot.pan_flat(input, mut camera, boost, dt)
+    if pilot.zoom_speed != 0.0 || input.pinch != 0.0 { pilot.zoom_flat(input, mut camera, guidance, dt) }
+}
+
+test "diving with W zooms towards the cursor and coasts to a stop" {
+    let pilot = Pilot {}
+    let camera = FlatCamera { center: PlanePoint {}, radius: 1.0 }
+    let input = Input { cursor: ScreenPoint { x: 0.5 } }
+    let guidance = FlatGuidance { lure: .None, range: RadiusRange { least: 1.0e-30, most: 2.0 } }
+    input.held[KEY_W] = true
+    for _ in 0..120 { pilot.fly_flat(input, mut camera, guidance, 1.0 / 120.0) }
+    assert camera.radius < 0.5 && camera.center.re.to_f64() > 0.0 && camera.center.im.to_f64() == 0.0
+    input.held[KEY_W] = false
+    for _ in 0..600 { pilot.fly_flat(input, mut camera, guidance, 1.0 / 120.0) }
+    assert pilot.zoom_speed == 0.0
+}

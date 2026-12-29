@@ -1,0 +1,38 @@
+/// Trades resolution for speed so the frame rate holds; the temporal pass hides the difference.
+namespace fractal_flyer
+
+const SCALE_MIN: f64 = 0.45
+const ITERATION_CAP_MIN: f64 = 600.0
+const ITERATION_CAP_MAX: f64 = 24000.0
+/// Milliseconds of each second the GPU may use; the rest of every refresh stays free.
+const GPU_MS_PER_SECOND: f64 = 720.0
+
+@derive(Copy)
+pub struct FramePacer {
+    scale: f64 = 0.6
+    /// Iteration ceiling for flat worlds, used once resolution alone is not enough.
+    iteration_cap: f64 = ITERATION_CAP_MAX
+    fps: f64 = 60.0
+}
+
+/// Learns from the last frame's GPU time.
+pub fn FramePacer.adapt(mut pacer: FramePacer, gpu_ms: f64, refresh_rate: f64, dt: f64) {
+    pacer.fps += (1.0 / std.f64.max(dt, 0.001) - pacer.fps) * 0.05
+    if gpu_ms <= 0.0 { return }
+    let budget = GPU_MS_PER_SECOND / refresh_rate
+    // Cost follows the pixel count, which is the square of the scale.
+    let wanted = pacer.scale * std.f64.clamp((budget / gpu_ms).sqrt(), 0.6, 1.4)
+    // Drop quickly, recover slowly.
+    let response = if wanted < pacer.scale { 0.35 } else { 0.05 }
+    pacer.scale = std.f64.clamp(pacer.scale + (wanted - pacer.scale) * response, SCALE_MIN, 1.0)
+    let strained = pacer.scale <= SCALE_MIN + 0.01 && gpu_ms > 2.2 * budget
+    pacer.iteration_cap = std.f64.clamp(pacer.iteration_cap * (if strained { 0.95 } else { 1.01 }), ITERATION_CAP_MIN, ITERATION_CAP_MAX)
+}
+
+test "the pacer drops resolution when frames run long and restores it when they do not" {
+    let pacer = FramePacer { scale: 1.0 }
+    for _ in 0..60 { pacer.adapt(20.0 * pacer.scale * pacer.scale, 120.0, 0.01) }
+    assert pacer.scale < 0.6 && pacer.scale >= SCALE_MIN
+    for _ in 0..200 { pacer.adapt(1.0 * pacer.scale * pacer.scale, 120.0, 0.01) }
+    assert pacer.scale == 1.0
+}

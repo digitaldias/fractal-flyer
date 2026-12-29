@@ -1,0 +1,157 @@
+/// Turns the AppKit event queue into one frame's worth of input.
+namespace fractal_flyer
+
+const EVENT_LEFT_DOWN: u64 = 1
+const EVENT_LEFT_UP: u64 = 2
+const EVENT_RIGHT_DOWN: u64 = 3
+const EVENT_RIGHT_UP: u64 = 4
+const EVENT_MOUSE_MOVED: u64 = 5
+const EVENT_LEFT_DRAGGED: u64 = 6
+const EVENT_KEY_DOWN: u64 = 10
+const EVENT_KEY_UP: u64 = 11
+const EVENT_MODIFIERS: u64 = 12
+const EVENT_ROTATE: u64 = 18
+const EVENT_SCROLL: u64 = 22
+const EVENT_MAGNIFY: u64 = 30
+
+/// Points at the top of the window that belong to the title bar, and the resize border.
+const TITLE_BAR_HEIGHT: f64 = 30.0
+const WINDOW_BORDER: f64 = 4.0
+/// Zoom per scroll unit: trackpads report many fine units, wheels a few coarse ones.
+const TRACKPAD_SCROLL_STEP: f64 = 0.010
+const WHEEL_SCROLL_STEP: f64 = 0.12
+
+pub struct Input {
+    held: [bool; 128] = [false; 128]
+    shift: bool = false
+    /// Keys that went down this frame.
+    pressed: Vec<u64> = []
+    cursor: ScreenPoint = ScreenPoint {}
+    dragging: bool = false
+    diving: bool = false
+    /// Drag since last frame, in view half-heights.
+    drag_x: f64 = 0.0
+    drag_y: f64 = 0.0
+    scroll: f64 = 0.0
+    pinch: f64 = 0.0
+    twist: f64 = 0.0
+    double_click: bool = false
+    /// The left button went down this frame, here, in points from the bottom left.
+    clicked: bool = false
+    click_x: f64 = 0.0
+    click_y: f64 = 0.0
+    /// Any mouse or keyboard activity at all.
+    active: bool = false
+    quit: bool = false
+}
+
+pub fn Input.is_held(input: Input, key: u64) -> bool { input.held[key] }
+
+/// +1, -1 or 0 from a pair of keys.
+pub fn Input.axis(input: Input, plus: u64, minus: u64) -> f64 {
+    (if input.held[plus] { 1.0 } else { 0.0 }) - (if input.held[minus] { 1.0 } else { 0.0 })
+}
+
+/// True when the pilot is actually steering, which ends an autopilot tour.
+pub fn Input.is_steering(input: Input) -> bool {
+    let keys: [u64; 10] = [KEY_W, KEY_A, KEY_S, KEY_D, KEY_Q, KEY_E, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]
+    for key in keys {
+        if input.held[key] { return true }
+    }
+    input.diving || input.scroll != 0.0 || input.pinch != 0.0 || input.twist != 0.0 || input.drag_x != 0.0
+        || input.drag_y != 0.0 || input.double_click
+}
+
+pub fn Input.begin_frame(mut input: Input) {
+    input.pressed.clear()
+    input.drag_x = 0.0
+    input.drag_y = 0.0
+    input.scroll = 0.0
+    input.pinch = 0.0
+    input.twist = 0.0
+    input.double_click = false
+    input.clicked = false
+    input.active = false
+}
+
+priv fn Input.press_left(mut input: Input, event: Obj, size: Extent) needs { Cocoa } {
+    let at = Cocoa.event_location(event)
+    input.dragging = at.y < size.height - TITLE_BAR_HEIGHT && at.y > WINDOW_BORDER && at.x > WINDOW_BORDER
+        && at.x < size.width - WINDOW_BORDER
+    input.clicked = true
+    input.click_x = at.x
+    input.click_y = at.y
+    input.double_click = input.dragging && Cocoa.click_count(event) == 2
+    input.active = true
+}
+
+priv fn Input.drag(mut input: Input, event: Obj, size: Extent) needs { Cocoa } {
+    if !input.dragging { return }
+    let half_height = std.f64.max(size.height, 1.0) / 2.0
+    input.drag_x += Cocoa.delta_x(event) / half_height
+    input.drag_y -= Cocoa.delta_y(event) / half_height
+    input.active = true
+}
+
+/// Returns whether AppKit should see the key press too.
+priv fn Input.press_key(mut input: Input, event: Obj) -> bool needs { Cocoa } {
+    let command = Cocoa.modifiers(event) & MOD_COMMAND != 0
+    let key = Cocoa.key_code(event).to_u64()
+    input.active = true
+    if command {
+        if key == KEY_Q || key == KEY_W { input.quit = true }
+        return !input.quit
+    }
+    if key < KEY_COUNT {
+        if !Cocoa.is_repeat(event) { input.pressed.push(key) }
+        input.held[key] = true
+    }
+    // Unhandled key presses would beep.
+    false
+}
+
+priv fn Input.release_key(mut input: Input, event: Obj) needs { Cocoa } {
+    let key = Cocoa.key_code(event).to_u64()
+    if key < KEY_COUNT { input.held[key] = false }
+}
+
+/// Scroll, pinch and two-finger rotation.
+priv fn Input.gesture(mut input: Input, kind: u64, event: Obj) needs { Cocoa } {
+    if kind == EVENT_SCROLL {
+        input.scroll += Cocoa.scroll_y(event) * (if Cocoa.is_precise(event) { TRACKPAD_SCROLL_STEP } else { WHEEL_SCROLL_STEP })
+    } else if kind == EVENT_MAGNIFY {
+        input.pinch += Cocoa.magnification(event)
+    } else {
+        input.twist += Cocoa.rotation(event).to_f64() * std.f64.PI / 180.0
+    }
+    input.active = true
+}
+
+/// Handles one event; returns whether AppKit should see it too.
+pub fn Input.take(mut input: Input, event: Obj, size: Extent) -> bool needs { Cocoa } {
+    let kind = Cocoa.event_type(event)
+    match kind {
+        EVENT_LEFT_DOWN => input.press_left(event, size)
+        EVENT_LEFT_UP => input.dragging = false
+        EVENT_RIGHT_DOWN => input.diving = true
+        EVENT_RIGHT_UP => input.diving = false
+        EVENT_MOUSE_MOVED => input.active = true
+        EVENT_LEFT_DRAGGED => input.drag(event, size)
+        EVENT_KEY_DOWN => return input.press_key(event)
+        EVENT_KEY_UP => {
+            input.release_key(event)
+            return false
+        }
+        EVENT_MODIFIERS => input.shift = Cocoa.modifiers(event) & MOD_SHIFT != 0
+        EVENT_SCROLL | EVENT_MAGNIFY | EVENT_ROTATE => input.gesture(kind, event)
+        _ => {}
+    }
+    true
+}
+
+pub fn Input.release_all(mut input: Input) {
+    input.held = [false; 128]
+    input.dragging = false
+    input.diving = false
+    input.shift = false
+}

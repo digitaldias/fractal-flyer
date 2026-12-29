@@ -1,0 +1,73 @@
+/// The command line verbs that render without a window.
+namespace fractal_flyer
+
+const SHOT_SIZE: PixelSize = PixelSize { width: 1440, height: 900 }
+const TOUR_SIZE: PixelSize = PixelSize { width: 960, height: 600 }
+const SHOT_SAMPLES: u64 = 16
+const TOUR_SAMPLES: u64 = 8
+const STILLS_PER_LEG: u64 = 4
+
+/// The argument at `index` as a number, or `fallback`.
+pub fn number_or(args: Vec<str>, index: u64, fallback: f64) -> f64 {
+    if index >= args.len() { return fallback }
+    std.num.parse_f64(args[index]) ?? fallback
+}
+
+pub fn film_arguments(args: Vec<str>) -> FilmTake {
+    let size = PixelSize { width: number_or(args, 5, 1920.0).to_u64(), height: number_or(args, 6, 1080.0).to_u64() }
+    FilmTake {
+        leg: number_or(args, 1, 0.0).to_u64()
+        from: number_or(args, 2, 0.0)
+        to: number_or(args, 3, 1.0)
+        frames: number_or(args, 4, 60.0).to_u64()
+        size
+    }
+}
+
+/// Moves the camera where the trailing arguments say, if they are there.
+priv fn place_camera(mut view: View, args: Vec<str>) {
+    if view.world.is_flat() && args.len() >= 7 {
+        let im = Fixed.parse(args[5]) ?? Fixed {}
+        view.flat_camera = FlatCamera {
+            center: PlanePoint { re: Fixed.parse(args[4]) ?? Fixed {}, im }
+            radius: number_or(args, 6, 1.0)
+            angle: number_or(args, 7, 0.0)
+        }
+    } else if args.len() >= 10 {
+        let eye = vec3(number_or(args, 4, 0.0), number_or(args, 5, 0.0), number_or(args, 6, 0.0))
+        let target = vec3(number_or(args, 7, 0.0), number_or(args, 8, 0.0), number_or(args, 9, 0.0))
+        view.solid_camera = SolidCamera.look(eye, target, vec3(0.0, 0.0, 1.0))
+        view.morph = number_or(args, 10, 0.0)
+    }
+}
+
+/// `shot FILE WORLD PALETTE [RE IM RADIUS | X Y Z TX TY TZ]`
+pub fn shot(args: Vec<str>) needs { Cocoa, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let world = WORLDS[number_or(args, 2, 0.0).to_u64() % WORLD_COUNT]
+    let view = View.open(world, number_or(args, 3, 0.0).to_u64())
+    place_camera(mut view, args)
+    let gpu = Gpu.open()?
+    let rgb = render_still(mut view, mut gpu, StillSpec { size: SHOT_SIZE, samples: SHOT_SAMPLES })
+    std.sys.Fs.write(args[1], encode_png(rgb, SHOT_SIZE.width, SHOT_SIZE.height))?
+    let milliseconds = std.text.fmt_f64_fixed(gpu.gpu_ms, 2)
+    let limit = view.reference.limit
+    std.sys.Stdio.eprintln("${args[1]}: limit $limit, reference ${view.reference.orbits.primary.len()}, $milliseconds ms/frame")
+}
+
+/// `tour FOLDER`: four stills from every leg of the guided tour, to check it by eye.
+pub fn tour_stills(folder: str) needs { Cocoa, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let gpu = Gpu.open()?
+    for i in 0..LEG_COUNT {
+        let current = leg(i)
+        let view = View.open(current.world, current.palette)
+        enter_leg(current, mut view)
+        for k in 0..STILLS_PER_LEG {
+            fly_leg(current, mut view, current.seconds * (0.16 + 0.26 * k.to_f64()))
+            let rgb = render_still(mut view, mut gpu, StillSpec { size: TOUR_SIZE, samples: TOUR_SAMPLES })
+            std.sys.Fs.write("$folder/leg$i-$k.png", encode_png(rgb, TOUR_SIZE.width, TOUR_SIZE.height))?
+            let gap = distance_text(gpu.clearance())
+            let milliseconds = std.text.fmt_f64_fixed(gpu.gpu_ms, 2)
+            std.sys.Stdio.eprintln("leg $i-$k ${current.world.title()}: clearance $gap, $milliseconds ms")
+        }
+    }
+}

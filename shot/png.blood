@@ -1,0 +1,61 @@
+/// A minimal PNG writer for 8-bit RGB and RGBA images.
+namespace fractal_flyer
+
+priv fn push_chunk(mut png: std.bytes.Bytes, tag: str, body: [u8]) {
+    let tagged = std.bytes.Bytes.with_capacity(body.len() + 4)
+    tagged.push_str(tag)
+    tagged.push_bytes(body)
+    png.push_u32_be(body.len().to_u32())
+    png.push_bytes(tagged.view_of())
+    png.push_u32_be(std.hash.crc32(tagged.view_of()))
+}
+
+/// Encodes tightly packed rows of RGB, or of RGBA when there are four bytes a pixel.
+pub fn encode_png(pixels: [u8], width: u64, height: u64) -> Vec<u8>
+requires pixels.len() == width * height * 3 || pixels.len() == width * height * 4 {
+    let depth = pixels.len() / (width * height)
+    let raw = std.bytes.Bytes.with_capacity((width * depth + 1) * height)
+    for y in 0..height {
+        // Filter 1 (Sub) suits smooth gradients and needs no look at the row above.
+        raw.push_byte(1)
+        let row = pixels[y * width * depth..(y + 1) * width * depth]
+        for i in 0..row.len() {
+            let left: u8 = if i >= depth { row[i - depth] } else { 0 }
+            raw.push_byte(row[i].wrapping_sub(left))
+        }
+    }
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push_byte(8)
+    header.push_byte(if depth == 4 { 6 } else { 2 })
+    header.push_bytes(b"\x00\x00\x00")
+    let png = std.bytes.Bytes.new()
+    png.push_bytes(b"\x89PNG\r\n\x1a\n")
+    push_chunk(mut png, "IHDR", header.view_of())
+    push_chunk(mut png, "IDAT", std.compress.deflate.deflate_zlib_level(raw.view_of(), 4))
+    push_chunk(mut png, "IEND", b"")
+    std.bytes.Bytes.into_vec(move png)
+}
+
+/// Linear light to an sRGB byte.
+pub fn srgb_byte(linear: f32) -> u8 {
+    let value = linear.clamp(0.0, 1.0)
+    let encoded = if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.pow(1.0 / 2.4) - 0.055 }
+    (encoded * 255.0 + 0.5).to_u8()
+}
+
+test "encode_png writes the signature and a decodable pixel stream" {
+    let png = encode_png([255, 0, 0, 0, 255, 0], 2, 1)
+    assert png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+    // IDAT body starts after signature (8), IHDR (25), length and tag (8).
+    let size = png[33].to_u64() * 16777216 + png[34].to_u64() * 65536 + png[35].to_u64() * 256 + png[36].to_u64()
+    let rows: Vec<u8> = []
+    let _ = std.compress.deflate.inflate_zlib_into(png.view_of()[41..41 + size], std.compress.deflate.Options {}, mut rows)?
+    assert rows == [1, 255, 0, 0, 1, 255, 0]
+}
+
+test "srgb_byte clamps and hits the standard midpoint" {
+    assert srgb_byte(-1.0) == 0 && srgb_byte(2.0) == 255
+    assert srgb_byte(0.2140) == 127
+}

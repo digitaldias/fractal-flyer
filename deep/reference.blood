@@ -1,0 +1,109 @@
+/// Keeps one good reference orbit for the current view. A reference must outlive the pixels that
+/// lean on it, so while flying we keep probing the view for longer-lived points, a little each frame.
+namespace fractal_flyer
+
+pub const LIMIT_MIN: u64 = 300
+pub const LIMIT_MAX: u64 = 24000
+/// A view this many radii from the reference gets a new one.
+const MAX_DRIFT_RADII: f64 = 300.0
+/// The skip table is built this much wider than the view, and rebuilt once the view is this much smaller.
+const SKIP_HEADROOM: f64 = 1.5
+const SKIP_STALE_RATIO: f64 = 8.0
+
+pub struct Reference {
+    world: World = World.Mandelbrot
+    julia_constant: PlanePoint = PlanePoint {}
+    center: PlanePoint = PlanePoint {}
+    orbits: OrbitSet = OrbitSet {}
+    /// Iterations a pixel gets before it counts as inside.
+    limit: u64 = LIMIT_MIN
+    /// Ceiling for `limit`; the frame pacer lowers it when the GPU cannot keep up.
+    limit_cap: u64 = LIMIT_MAX
+    /// While the view is still the limit may only rise, so the picture can settle.
+    hold_limit: bool = false
+    /// Goes up whenever the GPU copy is stale.
+    version: u64 = 0
+    sweep: Sweep = Sweep {}
+    /// Screen position the pilot points at.
+    pointer: ScreenPoint = ScreenPoint {}
+    /// Rich detail near the pointer: where a dive should head so it never ends in empty space.
+    lure: Option<PlanePoint> = .None
+}
+
+/// The view a reference has to serve.
+@derive(Copy)
+pub struct ReferenceTarget {
+    world: World
+    camera: FlatCamera
+    julia_constant: PlanePoint = PlanePoint {}
+    aspect: f64
+}
+
+/// Points the reference somewhere new. `center` is in z for Julia sets and in c otherwise.
+pub fn Reference.aim(mut reference: Reference, world: World, center: PlanePoint, julia_constant: PlanePoint) {
+    let steps = std.num.min(LIMIT_MAX, reference.limit * 2 + 200)
+    reference.world = world
+    reference.center = center
+    reference.julia_constant = julia_constant
+    if world is .Julia {
+        reference.orbits.primary = Orbit.trace(world, center, julia_constant, steps)
+        reference.orbits.critical = Orbit.trace(world, PlanePoint {}, julia_constant, steps)
+    } else {
+        reference.orbits.primary = Orbit.trace(world, PlanePoint {}, center, steps)
+        reference.orbits.critical = Orbit {}
+    }
+    reference.orbits.skips = SkipTable {}
+    reference.version += 1
+}
+
+/// Escape test at a plane offset from the reference.
+pub fn Reference.test(reference: Reference, dx: f64, dy: f64, limit: u64) -> ProbeResult {
+    let start = if reference.world is .Julia { Perturbation { z_x: dx, z_y: dy } } else { Perturbation { c_x: dx, c_y: dy } }
+    probe(reference.world, reference.orbits, start, limit)
+}
+
+/// Re-aims when the view moved away or the orbit is too short, and returns the view's offset from
+/// the reference.
+priv fn Reference.follow(mut reference: Reference, target: ReferenceTarget) -> (f64, f64) {
+    let world = target.world
+    let camera = target.camera
+    let here = reference.center
+    let offset = PlanePoint.delta(reference.center, camera.center)
+    let distance = std.f64.hypot(offset.0, offset.1)
+    if reference.orbits.primary.len() == 0 || world != reference.world || distance > MAX_DRIFT_RADII * camera.radius {
+        reference.aim(world, camera.center, target.julia_constant)
+        reference.sweep.restart()
+        return (0.0, 0.0)
+    }
+    let constant_moved = world is .Julia && target.julia_constant != reference.julia_constant
+    let too_short = !reference.orbits.primary.escaped
+        && reference.orbits.primary.len() <= std.num.min(LIMIT_MAX, reference.limit + reference.limit / 2)
+    if constant_moved || too_short { reference.aim(world, here, target.julia_constant) }
+    offset
+}
+
+/// Rebuilds the skip table when the view no longer matches the span it was made for.
+priv fn Reference.fit_skips(mut reference: Reference, target: ReferenceTarget, offset: (f64, f64)) {
+    if !(target.world is .Mandelbrot) { return }
+    let span = std.f64.hypot(offset.0, offset.1) + target.camera.radius * std.f64.hypot(target.aspect, 1.0)
+    if span > reference.orbits.skips.span || span < reference.orbits.skips.span / SKIP_STALE_RATIO {
+        reference.orbits.skips = SkipTable.build(reference.orbits.primary, span * SKIP_HEADROOM)
+        reference.version += 1
+    }
+}
+
+/// Brings the reference up to date, spending about `budget` iterations on probing.
+pub fn Reference.update(mut reference: Reference, target: ReferenceTarget, budget: u64) {
+    let offset = reference.follow(target)
+    reference.fit_skips(target, offset)
+    reference.probe_view(target, offset, budget)
+    if reference.sweep.is_complete() { reference.finish_sweep(target) }
+}
+
+/// Escape count at a point of the view, `.None` inside the set.
+pub fn Reference.count_at(reference: Reference, camera: FlatCamera, at: ScreenPoint) -> Option<u64> {
+    let offset = PlanePoint.delta(reference.center, camera.center)
+    let shift = camera.offset(at)
+    let result = reference.test(offset.0 + shift.0, offset.1 + shift.1, reference.limit)
+    if result.escaped { .Some(result.count) } else { .None }
+}
